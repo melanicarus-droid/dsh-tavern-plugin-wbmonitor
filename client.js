@@ -162,7 +162,7 @@ window.__ModuleLoader__.load({
           style: { marginTop: 8, padding: '10px 12px', borderRadius: 8, background: 'rgba(127,127,127,.10)', border: '1px solid rgba(127,127,127,.22)' },
         },
           numField('检索深度', '0=只看本轮输入，1=+最近 1 轮正文，2=+最近 2 轮正文，最多 3 轮', depthText, setDepthText, 'scanRounds', 2),
-          numField('单轮补充最大条目', '范围 0~80。宿主对单个来源限 20 条，插件分四片注册扩容：命中少时只有前几片出条目，不会多送。命中的条目先剔除官方本轮已发送的，再按 BM25 得分降序（同分按条目 order 升序），取前 N 条补送', maxText, setMaxText, 'maxEntries', 5)),
+          numField('单轮补充最大条目', '范围 0~80。补送走 Tavern 插件通道「本轮上下文段落」（turnSection），单段上限 8000 字，插件注册 8 段自动装箱：命中少时只有前几段有内容，不会多送。命中的条目先剔除官方本轮已发送的，再按 BM25 得分降序（同分按条目 order 升序），取前 N 条补送', maxText, setMaxText, 'maxEntries', 5)),
         msg ? h('div', { style: { color: '#3fb950', fontSize: 11.5, marginTop: 8 } }, msg) : null,
       )
     }
