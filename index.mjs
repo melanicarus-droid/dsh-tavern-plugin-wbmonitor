@@ -82,25 +82,31 @@ function collectTools(requests) {
   for (const item of Array.isArray(requests) ? requests : []) {
     const messages = item?.request?.messages
     if (!Array.isArray(messages)) continue
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i]
-      const calls = msg?.tool_calls || msg?.toolCalls
-      if (!Array.isArray(calls) || !calls.length) continue
-      const pending = calls.map(call => ({
-        turn: item?.turn ?? null,
-        name: call?.function?.name || call?.name || '',
-        args: call?.function?.arguments ?? call?.arguments ?? '',
-        result: null,
-      }))
-      for (const p of pending) rows.push(p)
-      // 后续 tool 消息按顺序配对
-      let cursor = 0
-      for (let j = i + 1; j < messages.length && cursor < pending.length; j++) {
-        const m2 = messages[j]
-        if (m2?.role !== 'tool') continue
-        pending[cursor].result = textOf(m2)
-        cursor++
+    // 记下每条调用的 callId，结果按 callId 配对；两种形态都要认：
+    //  ① DSH 原生：调用是 assistant.content 里 type='tool-call' 的块，结果在 role='tool' 的 toolCallId 上
+    //  ② OpenAI 兼容：调用在 message.tool_calls，结果按出现顺序配对
+    const byCallId = new Map()
+    for (const msg of messages) {
+      const blocks = Array.isArray(msg?.content)
+        ? msg.content.filter(block => block && (block.type === 'tool-call' || block.type === 'tool_use'))
+        : []
+      const legacy = Array.isArray(msg?.tool_calls) ? msg.tool_calls : (Array.isArray(msg?.toolCalls) ? msg.toolCalls : [])
+      const calls = [
+        ...blocks.map(block => ({ id: block.id || block.toolCallId || '', name: block.name || block.toolName || '', args: block.arguments ?? block.input ?? '' })),
+        ...legacy.map(call => ({ id: call?.id || '', name: call?.function?.name || call?.name || '', args: call?.function?.arguments ?? call?.arguments ?? '' })),
+      ]
+      for (const call of calls) {
+        if (!call.name) continue
+        const row = { turn: item?.turn ?? null, name: String(call.name), args: call.args, result: null }
+        if (call.id) byCallId.set(String(call.id), row)
+        rows.push(row)
       }
+    }
+    for (const msg of messages) {
+      if (msg?.role !== 'tool') continue
+      const id = msg.toolCallId || msg.tool_call_id || msg?.source?.callId
+      const row = id ? byCallId.get(String(id)) : null
+      if (row && row.result === null) row.result = textOf(msg)
     }
   }
   return rows
@@ -436,13 +442,18 @@ export function apply(ctx) {
     const material = await ctx.tavern.getPlayMaterial({ gameId }).catch(() => null)
     const recall = await ctx.tavern.readWorldbookRecall({ gameId, turn }).catch(() => null)
 
-    // 未指定轮次时回落到最新可用轮（面板刚打开、还没选定轮次的情况）
+    // 未指定轮次时回落到最新一轮。recall 日志要等该轮生成完才落盘，而请求日志是生成时就写的，
+    // 所以先看 recall 的最新轮，再向下探一格——正在生成的那一轮也就能被看到。
     if (!Number.isFinite(Number(turn)) || Number(turn) <= 0) {
       const at = Array.isArray(recall?.availableTurns) ? recall.availableTurns : []
-      turn = at.length ? Number(at[at.length - 1]) : undefined
+      let latest = at.length ? Number(at[at.length - 1]) : 0
+      const probe = await ctx.tavern.readModelRequests({ gameId, turn: latest + 1 }).catch(() => null)
+      if (Array.isArray(probe?.requests) && probe.requests.length) latest += 1
+      turn = latest || undefined
     }
-    const requests = await ctx.tavern.readModelRequests({ gameId, turn }).catch(() => null)
 
+
+    const requests = await ctx.tavern.readModelRequests({ gameId, turn }).catch(() => null)
     const list = Array.isArray(requests?.requests) ? requests.requests : []
 
     // 注入段只出现在前台正文请求里；后台候选请求没有这一段
