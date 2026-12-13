@@ -1,6 +1,6 @@
 {
   "name": "tavern-plugin-wbmonitor",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "世界书中枢：监视 DSH Tavern 的世界书条目命中与注入，并把关键词命中却被名额或冷却挡掉的条目补进上下文",
   "license": "MIT",

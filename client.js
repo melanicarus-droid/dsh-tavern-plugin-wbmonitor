@@ -309,36 +309,22 @@ window.__ModuleLoader__.load({
         data ? [
             (() => {
               const all = data.injected?.sections || []
-              const off = all.filter(s => s.source === 'official')
-              const plg = all.filter(s => s.source === 'plugin')
+              const green = all.filter(s => s.constant !== true)
+              const off = green.filter(s => s.source === 'official')
+              const plg = green.filter(s => s.source === 'plugin')
               const sum = list => list.reduce((a, s) => a + (s.chars || 0), 0)
-              return sectionTitle('实际注入段（DSHT ' + off.length + ' 条 ' + sum(off) + ' 字 · 插件 ' + plg.length + ' 条 ' + sum(plg) + ' 字）')
+              return sectionTitle('实际注入段 · 绿灯条目（DSHT ' + off.length + ' 条 ' + sum(off) + ' 字 · 插件 ' + plg.length + ' 条 ' + sum(plg) + ' 字）')
             })(),
-            h('div', { style: { fontSize: 12.5, marginBottom: 4 } }, '补充命中插件是否重复注入 DSHT 已注入条目：'),
-            (data.injected?.dupes || []).length
-              ? h('div', {
-                  style: { display: 'grid', gap: 4, marginBottom: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(255,107,107,.10)', border: '1px solid rgba(255,107,107,.45)' },
-                },
-                  h('div', { style: { fontWeight: 600, color: '#ff6b6b', fontSize: 12.5 } }, '已检测到插件重复注入：'),
-                  data.injected.dupes.map((d, i) => h('div', { key: i, style: { fontSize: 12.5 } },
-                    d.title,
-                    h('span', { style: { ...dim, marginLeft: 8 } }, '官方 ' + d.officialChars + ' 字 / 插件 ' + d.pluginChars + ' 字'))))
-              : h('div', { style: { color: '#3fb950', fontSize: 12.5, marginBottom: 10 } }, '未发现重复注入'),
+            h('div', { style: { fontSize: 12, marginBottom: 6, ...dim } }, '只统计绿灯（非常驻）条目；蓝灯常驻条目与宿主其它结构块不计入。'),
             (() => {
-              const secs = data.injected?.sections || []
-              const official = secs.filter(s => s.source === 'official')
-              const plugin = secs.filter(s => s.source === 'plugin')
-              const pane = list => list.length
-                ? h('div', { style: { display: 'grid', gap: 6, marginBottom: 8 } }, list.map((s, i) => h('div', {
-                    key: i,
-                    style: { padding: '8px 10px', borderRadius: 6, background: 'rgba(127,127,127,.10)', border: '1px solid rgba(127,127,127,.22)' },
-                  },
-                  h('div', { style: { fontWeight: 600, fontSize: 12.5, marginBottom: 4 } },
-                    s.title, h('span', { style: { ...dim, fontWeight: 400, marginLeft: 6 } }, s.chars + ' 字')),
-                  h('div', { style: { whiteSpace: 'pre-wrap', ...mono, maxHeight: 180, overflow: 'auto', ...dim } }, s.text))))
-                : h('div', { style: dim }, '（无）')
+              const dupes = data.injected?.dupes || []
+              return h('div', { style: { fontSize: 12, marginBottom: 10, ...dim } },
+                '补充命中插件是否重复注入 DSHT 已注入条目：',
+                dupes.length
+                  ? h('span', { style: { color: '#ff6b6b' } },
+                      '已检测到重复注入，' + dupes.map(d => d.title + '（官方 ' + d.officialChars + ' 字 / 插件 ' + d.pluginChars + ' 字）').join('、'))
+                  : h('span', { style: { color: '#3fb950' } }, '未发现重复注入'))
             })(),
-
           sectionTitle('条目对照（' + rows.length + ' 条：卡内嵌世界书 ' + (data.cardEmbeddedCount ?? 0) + ' · 独立世界书 ' + (data.standaloneCount ?? 0) + ' · 临时条目 ' + (data.tempCount ?? 0) + '）'),
           h('table', { style: { width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' } },
             h('colgroup', null,

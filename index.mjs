@@ -199,27 +199,48 @@ function bm25Scores(queryTokens, corpus) {
   return scores
 }
 
-// 把注入段按条目切分：官方是「【世界书 · 标题】」，插件（worldbookSource）是「[标题] 正文」
-function splitInjectedSections(block, pluginTitles) {
+// 把注入段按条目切分。段起点有两种标记：
+//  ① 宿主注入的世界书条目：【世界书 · 标题】
+//  ② 宿主其它结构化块（如【场景信息（每轮必出）】、标题提醒）——也必须独立成段，
+//     否则它们会被并入前一个条目，导致该条目字数虚高。
+// 插件（worldbookSource）补送的是「[标题] 正文」。
+function splitInjectedSections(block, pluginTitles, constantTitles) {
   const text = String(block || '')
   if (!text) return []
   const marks = []
-  for (const m of text.matchAll(/【世界书[ ·]*([^】]+)】/g)) {
-    marks.push({ index: m.index, source: 'official', title: String(m[1] || '').trim() })
+  for (const m of text.matchAll(/(?:^|\n)【([^】\n]{1,80})】/g)) {
+    const raw = String(m[1] || '').trim()
+    const isBook = /^世界书[ ·]*/.test(raw)
+    marks.push({
+      index: m.index + (m[0].startsWith('\n') ? 1 : 0),
+      source: 'official',
+      kind: isBook ? 'entry' : 'block',
+      title: isBook ? raw.replace(/^世界书[ ·]*/, '').trim() : raw,
+    })
   }
   const allowed = pluginTitles instanceof Set ? pluginTitles : null
   for (const m of text.matchAll(/(?:^|\n)\[([^\]\n]{1,80})\][ \u3000]/g)) {
     const title = String(m[1] || '').trim()
     // 只认本轮插件真的补送过的标题，避免正文里的方括号被误判成插件条目
     if (allowed && !allowed.has(title.normalize('NFKC').replace(/\s+/g, ''))) continue
-    marks.push({ index: m.index + (m[0].startsWith('\n') ? 1 : 0), source: 'plugin', title })
+    marks.push({ index: m.index + (m[0].startsWith('\n') ? 1 : 0), source: 'plugin', kind: 'entry', title })
   }
   marks.sort((a, b) => a.index - b.index)
   const dedup = marks.filter((m, i) => i === 0 || m.index !== marks[i - 1].index)
+  const constant = constantTitles instanceof Set ? constantTitles : new Set()
   return dedup.map((m, i) => {
     const end = i + 1 < dedup.length ? dedup[i + 1].index : text.length
     const body = text.slice(m.index, end).trim()
-    return { source: m.source, title: m.title, chars: body.length, text: body.slice(0, 1200) }
+    const key = String(m.title || '').normalize('NFKC').replace(/\s+/g, '')
+    return {
+      source: m.source,
+      kind: m.kind,
+      // 常驻（蓝灯）与宿主结构块都不算「绿灯条目」，面板统计时排除
+      constant: m.kind !== 'entry' || constant.has(key),
+      title: m.title,
+      chars: body.length,
+      text: body.slice(0, 1200),
+    }
   })
 }
 
@@ -710,11 +731,13 @@ export function apply(ctx) {
     }
     const persistForSplit = await ctx.tavern.readPluginData().catch(() => null)
     const sentTitles = new Set(((persistForSplit?.lastSent?.items) || []).map(it => String(it?.title || '').normalize('NFKC').replace(/\s+/g, '')).filter(Boolean))
-    const injectedSections = splitInjectedSections(injectedBlock, sentTitles)
+    // 常驻（蓝灯）标题集合：切分时据此把常驻段排除在绿灯统计之外
+    const constantTitles = new Set(pool.filter(e => e?.constant === true).map(e => keyTitle(e?.title ?? e?.comment ?? e?.name)).filter(Boolean))
+    const injectedSections = splitInjectedSections(injectedBlock, sentTitles, constantTitles)
     const injectedDupes = (() => {
-      const official = injectedSections.filter(s => s.source === 'official')
-      const plugin = injectedSections.filter(s => s.source === 'plugin')
+      const official = injectedSections.filter(s => s.source === 'official' && s.constant !== true)
       const out = []
+      const plugin = injectedSections.filter(s => s.source === 'plugin')
       for (const p of plugin) {
         const kp = keyTitle(p.title)
         if (!kp) continue
