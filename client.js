@@ -1,5 +1,5 @@
 // 世界书监控插件 · 浏览器侧（侧栏面板）
-// 只展示宿主侧 wbmon/snapshot 的结果，不往上下文写任何东西。
+// 只展示 DSHT 侧 wbmon/snapshot 的结果，不往上下文写任何东西。
 window.__ModuleLoader__.load({
   id: 'tavern-plugin-wbmonitor',
   factory: (require) => {
@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       const [msg, setMsg] = useState('')
       // 输入框用字符串暂存，失焦才转数字；直接绑数字会让删空被 Number('') 顶成 0
       const [depthText, setDepthText] = useState('')
-      const [maxText, setMaxText] = useState('')
+      const [budgetText, setBudgetText] = useState('')
 
       const load = async () => {
         try {
@@ -94,8 +94,8 @@ window.__ModuleLoader__.load({
       useEffect(() => { load() }, [])
       useEffect(() => {
         if (!cfg) return
-        setDepthText(String(cfg.scanDepth == null ? 4 : cfg.scanDepth))
-        setMaxText(String(cfg.maxEntries == null ? 5 : cfg.maxEntries))
+        setDepthText(String(cfg.scanDepth == null ? 2 : cfg.scanDepth))
+        setBudgetText(String(cfg.budget == null ? 35000 : cfg.budget))
       }, [cfg])
 
       const save = async patch => {
@@ -140,7 +140,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: { marginBottom: 14 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-          h('span', { style: { fontWeight: 600, fontSize: 15 } }, '⚙ 补充命中'),
+          h('span', { style: { fontWeight: 600, fontSize: 15 } }, '⚙ 补充命中召回'),
           moduleHelpDot(HELP, help, 'persist', setHelp),
           h('button', {
             type: 'button', role: 'switch',
@@ -157,12 +157,12 @@ window.__ModuleLoader__.load({
           })),
           h('span', { style: { ...dim, fontSize: 12.5 } }, cfg.enabled === false ? '已关闭' : '已开启')),
         help && help.id === 'persist' ? h(InlineHelp, { content: help.lines, onClose: () => setHelp(null) }) : null,
-        h('div', { style: { ...dim, fontSize: 12, marginTop: 4 } }, '默认开启：绿灯档案命中后，即使处于官方十轮冷却，也继续每轮送到正文。不对其他插件生成的临时条目生效。'),
+        h('div', { style: { ...dim, fontSize: 12, marginTop: 4 } }, '绿灯条目命中后，排除 DSHT 世界书已召回的条目，以及其他插件生成的临时条目，剩余条目进入补充命中召回。'),
         h('div', {
           style: { marginTop: 8, padding: '10px 12px', borderRadius: 8, background: 'rgba(127,127,127,.10)', border: '1px solid rgba(127,127,127,.22)' },
         },
-          numField('检索深度（消息条数）', '0=关闭；1=仅当轮输入；2=当轮输入+上轮正文', depthText, setDepthText, 'scanDepth', 4),
-          numField('单轮补充最大条目', '范围 0~80。宿主对单个来源限 20 条，插件分四片注册扩容：命中少时只有前几片出条目，不会多送。命中的条目先剔除官方本轮已发送的，再按 BM25 得分降序（同分按条目 order 升序），取设置的最大条目数量补送', maxText, setMaxText, 'maxEntries', 5)),
+          numField('默认扫描深度（消息条数）', '条目自己设了「扫描消息数」时按条目走，这里只在条目没设时生效。0=不扫；1=仅本轮输入；2=本轮输入+上一条剧情正文（与 DSHT 世界书默认一致）。', depthText, setDepthText, 'scanDepth', 2),
+          numField('单轮补送预算（token）', '0~60000，0 表示一条都不补。按 BM25 得分降序逐条判断：整条放不进预算就跳过，继续看后面更小的条目，不会把一条切成残缺的几片。DSHT 自己的世界书预算是 8192，本项是插件补送部分的额外预算。', budgetText, setBudgetText, 'budget', 35000)),
         msg ? h('div', { style: { color: '#3fb950', fontSize: 11.5, marginTop: 8 } }, msg) : null,
       )
     }
@@ -174,8 +174,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [loading, setLoading] = useState(false)
       const [turn, setTurn] = useState(undefined)
-      // 默认全勾：一打开就列出全部条目
-      const [active, setActive] = useState(() => new Set(FILTERS.map(f => f[0])))
+      // 默认勾选除「常驻」外的全部：常驻条目每轮固定进前缀，不参与关键词与补送，默认折起来。
+      // 注意不含 'all'——'all' 只是「全选」按钮的开关态，不是过滤条件。
+      const [active, setActive] = useState(() => new Set(FILTERS.map(f => f[0]).filter(k => k !== 'constant' && k !== 'all')))
       const [showDiag, setShowDiag] = useState(false)
 
       const load = async (nextTurn) => {
@@ -204,7 +205,7 @@ window.__ModuleLoader__.load({
       const rows = useMemo(() => {
         const list = Array.isArray(data?.theory) ? data.theory : []
         const kept = list.filter(row => {
-          if (active.has('all')) return true
+          // 'all' 不参与过滤：它只表示「子项是否全勾」，不能让未勾的「常驻」漏出来
           if (active.has('input') && row.fromInput.length) return true
           if (active.has('prev') && row.fromPrev.length) return true
           if (active.has('out') && row.inOutput) return true
@@ -225,8 +226,8 @@ window.__ModuleLoader__.load({
           dot('monitor', [
             '用途：只读观测面板，不修改任何数据。',
             '内容：本局可参与召回的条目（卡内条目、绑定世界书、插件注册条目）、本轮召回结果、以及实际拼进请求末尾的世界书正文。',
-            '轮次：以宿主楼层号计。切换开场白会占用楼层编号，所以后面会标出本局有哪些空轮——用宿主轮号减去空轮数，就是实际游玩轮数。',
-            '判定：常驻与冷却中取宿主判定结果；插件送达按注入段正文比对。',
+            '轮次：以 DSHT 楼层号计。切换开场白会占用楼层编号，所以后面会标出本局有哪些空轮——用 DSHT 轮号减去空轮数，就是实际游玩轮数。',
+            '判定：常驻与冷却中取 DSHT 判定结果；插件送达按注入段正文比对。',
           ]),
           h('button', {
             onClick: () => load(turn), disabled: loading,
@@ -259,9 +260,9 @@ window.__ModuleLoader__.load({
           h('span', { style: { margin: '0 8px', ...dim } }, '·'),
           h('span', null, '条目 ', h('b', null, String((data.theory || []).length))),
           h('span', { style: { margin: '0 8px', ...dim } }, '·'),
-          h('span', null, '常驻段(候选准备) ', h('b', null, String(data.constantWorldbookChars ?? 0)), ' 字'),
+          h('span', null, '常驻段(候选准备) ', h('b', null, Number(data.constantWorldbookTok ?? 0).toLocaleString('en-US')), ' token'),
           h('span', { style: { margin: '0 8px', ...dim } }, '·'),
-          h('span', null, '注入段 ', h('b', null, String(data.injected?.chars ?? 0)), ' 字'))
+          h('span', null, '注入段 ', h('b', null, Number(data.injectedTok ?? 0).toLocaleString('en-US')), ' token'))
         : null,
 
         showDiag && diag ? h('div', {
@@ -284,24 +285,25 @@ window.__ModuleLoader__.load({
               '已注入：最终被送进注入段。',
               '冷却中：处于十轮冷却；常驻：蓝灯条目；本轮无命中：没匹配到关键词；工具检索：模型通过工具读过。'
             ]),
-            FILTERS.map(([key, label]) => h('label', { key, style: { cursor: 'pointer', whiteSpace: 'nowrap', fontSize: 12.5 } },
+            FILTERS.map(([key, label]) => {
+              // 「显示全部」的勾选态由子项推导，不是自己存一个 'all'
+              const subKeys = FILTERS.map(f => f[0]).filter(k => k !== 'all')
+              const allOn = subKeys.every(k => active.has(k))
+              return h('label', { key, style: { cursor: 'pointer', whiteSpace: 'nowrap', fontSize: 12.5 } },
               h('input', {
-              type: 'checkbox', checked: active.has(key), style: { marginRight: 4, verticalAlign: 'middle' },
+              type: 'checkbox', checked: key === 'all' ? allOn : active.has(key), style: { marginRight: 4, verticalAlign: 'middle' },
               onChange: () => {
-                // 「显示全部」与其余项联动：勾它=全选；在全部状态下取消任一项=全部取消
                 if (key === 'all') {
-                  setActive(active.has('all') ? new Set() : new Set(FILTERS.map(f => f[0])))
+                  // 全勾 ↔ 全不选（'all' 自身永不进集合）
+                  setActive(allOn ? new Set() : new Set(subKeys))
                   return
                 }
-                // 子项全部勾满 → 自动点亮「显示全部」；取消任一子项 → 「显示全部」熄灭
                 const next = new Set(active)
-                next.delete('all')
                 next.has(key) ? next.delete(key) : next.add(key)
-                const allKeys = FILTERS.map(f => f[0]).filter(k => k !== 'all')
-                if (allKeys.every(k => next.has(k))) next.add('all')
                 setActive(next)
               },
-            }), label))
+            }), label)
+            })
             ),
             help && help.id === 'filter' ? h(InlineHelp, { content: help.lines, onClose: () => setHelp(null) }) : null,
           ) : null,
@@ -312,34 +314,61 @@ window.__ModuleLoader__.load({
               const green = all.filter(s => s.constant !== true)
               const off = green.filter(s => s.source === 'official')
               const plg = green.filter(s => s.source === 'plugin')
-              const sum = list => list.reduce((a, s) => a + (s.chars || 0), 0)
-              return sectionTitle('实际注入段 · 绿灯条目（DSHT ' + off.length + ' 条 ' + sum(off) + ' 字 · 插件 ' + plg.length + ' 条 ' + sum(plg) + ' 字）')
+              const sum = list => list.reduce((a, s) => a + (s.tok || 0), 0)
+              return sectionTitle('实际注入段 · 绿灯条目（DSHT ' + off.length + ' 条 ' + sum(off).toLocaleString('en-US') + ' token · 插件 ' + plg.length + ' 条 ' + sum(plg).toLocaleString('en-US') + ' token）')
             })(),
-            h('div', { style: { fontSize: 12, marginBottom: 6, ...dim } }, '只统计绿灯（非常驻）条目；蓝灯常驻条目与宿主其它结构块不计入。'),
+            h('div', { style: { fontSize: 12, marginBottom: 6, ...dim } }, '只统计绿灯（非常驻）条目；蓝灯常驻条目与 DSHT 其它结构块不计入。'),
             (() => {
               const dupes = data.injected?.dupes || []
               return h('div', { style: { fontSize: 12, marginBottom: 10, ...dim } },
                 '补充命中插件是否重复注入 DSHT 已注入条目：',
                 dupes.length
                   ? h('span', { style: { color: '#ff6b6b' } },
-                      '已检测到重复注入，' + dupes.map(d => d.title + '（官方 ' + d.officialChars + ' 字 / 插件 ' + d.pluginChars + ' 字）').join('、'))
+                      '已检测到重复注入，' + dupes.map(d => d.title + '（官方 ' + Number(d.officialTok || 0).toLocaleString('en-US') + ' token / 插件 ' + Number(d.pluginTok || 0).toLocaleString('en-US') + ' token）').join('、'))
                   : h('span', { style: { color: '#3fb950' } }, '未发现重复注入'))
+            })(),
+            (() => {
+              const dropped = data.injected?.dropped || []
+              const capacity = Number(data.injected?.capacity) || 0
+              const sentCount = Number(data.injected?.sentCount) || 0
+              const usedTok = Number(data.injected?.usedTok) || 0
+              const budget = Number(data.injected?.budget) || 0
+              const budgetText = '预算 ' + usedTok.toLocaleString('en-US') + ' / ' + budget.toLocaleString('en-US') + ' token'
+              const head = '补充命中：送出 ' + sentCount + ' 条，' + budgetText
+              if (!dropped.length) {
+                return h('div', { style: { fontSize: 12, marginBottom: 10, ...dim } }, head + '，未超限。')
+              }
+              // 两种丢弃原因分开写：整条放不进预算 vs 段落容量用尽
+              const byBudget = dropped.filter(d => d && d.reason === 'budget')
+              const byCapacity = dropped.filter(d => d && d.reason !== 'budget')
+              const parts = []
+              if (byBudget.length) parts.push('预算不足 ' + byBudget.length + ' 条（' + byBudget.map(d => d.title + ' 需 ' + d.need + ' tok').join('、') + '）')
+              if (byCapacity.length) parts.push('段落容量用尽 ' + byCapacity.length + ' 条（' + byCapacity.map(d => d.title).join('、') + '）')
+              return h('div', { style: { fontSize: 12, marginBottom: 10, ...dim } },
+                head + '。',
+                h('span', { style: { color: '#d29922' } }, '未补送：' + parts.join('；')))
             })(),
           sectionTitle('条目对照（' + rows.length + ' 条：卡内嵌世界书 ' + (data.cardEmbeddedCount ?? 0) + ' · 独立世界书 ' + (data.standaloneCount ?? 0) + ' · 临时条目 ' + (data.tempCount ?? 0) + '）'),
           h('table', { style: { width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' } },
             h('colgroup', null,
-              h('col', { style: { width: '38%' } }),
-              h('col', { style: { width: '15%' } }),
-              h('col', { style: { width: '16%' } }),
-              h('col', { style: { width: '12%' } }),
-              h('col', { style: { width: '10%' } }),
-              h('col', { style: { width: '14%' } })),
+              h('col', { style: { width: '30%' } }),
+              h('col', { style: { width: '9%' } }),
+              h('col', { style: { width: '14%' } }),
+              h('col', { style: { width: '11%' } }),
+              h('col', { style: { width: '11%' } }),
+              h('col', { style: { width: '8%' } }),
+              h('col', { style: { width: '17%' } })),
             h('thead', null, h('tr', null,
               h('th', { style: th }, '标题'),
+              h('th', { style: th }, 'token ', dot('chars', [
+                '该条目正文的 token 估算，与 DSHT estimateWorldBookTokens 同算法（ASCII 4 字算 1，其它 0.6/字）。',
+                '不是实际计费值，供应商口径会有 ±10% 偏差；用于横向比较条目轻重。',
+                '分片补送的长条目按整条原文算；「实际注入段」里是各段实测值。',
+              ])),
               h('th', { style: th }, '类型/通道 ', dot('type', [
                 '蓝灯（常驻）：正文每轮写入系统提示前缀，不参与关键词匹配。',
-                '绿灯（非常驻）：不进固定前缀。宿主每轮按 BM25 排名取前 5 条注入，送过的进十轮冷却，其余只降级成标题提醒——命中不等于送达。',
-                '浅绿灯（临时）：其他插件（如 Narrative Anchor System）为本局注册的会话条目，走宿主的插件来源通道，冷却与召回由该插件自行管理，本插件不进行补送，也不占卡内条目名额。',
+                '绿灯（非常驻）：不进固定前缀。DSHT 每轮按 BM25 排名取前 5 条注入，送过的进十轮冷却，其余只降级成标题提醒——命中不等于送达。',
+                '浅绿灯（临时）：其他插件（如 Narrative Anchor System）为本局注册的会话条目，走 DSHT 的插件来源通道，冷却与召回由该插件自行管理，本插件不进行补送，也不占卡内条目名额。',
                 '紫灯（MVU 专用）：标题含 [mvu_update] 的条目，只在后台结算阶段读取，不进入正文。',
                 '红灯（禁用）：条目已关闭，不进入任何环节。',
                 '通道后缀：tail / prefix 表示条目被显式指定了注入位置。',
@@ -356,7 +385,7 @@ window.__ModuleLoader__.load({
                 '两个标记可同时出现；「无」表示本轮既未命中也不在冷却。',
               ])),
               h('th', { style: th }, '得分 ', dot('score', [
-                '宿主对命中条目算出的 BM25 分值，仅关键词命中时存在。',
+                'DSHT 对命中条目算出的 BM25 分值，仅关键词命中时存在。',
                 '多个条目同时命中时按分值降序取前 5 条送入；场景信息等常驻条目没有分值。',
                 '空值表示该条目本轮未被评分（未命中，或由其他通道注入）。',
               ])),
@@ -389,6 +418,9 @@ window.__ModuleLoader__.load({
                   },
                 }),
                 row.title || row.ref),
+              h('td', { style: { ...td, ...mono, whiteSpace: 'nowrap' } },
+                (row.tok === null || row.tok === undefined || row.tok === 0)
+                  ? h('span', { style: dim }, '—') : Number(row.tok).toLocaleString('en-US')),
               h('td', { style: td },
                 row.isMvu
                   ? tag('MVU专用', '#a371f7')
@@ -429,7 +461,7 @@ window.__ModuleLoader__.load({
               c.reason ? h('span', { style: { ...dim, ...mono } }, '  [' + c.reason + ']') : null)),
             (data.outputs || []).map(o => h('div', { key: 'o' + o.ref },
               h('span', { style: dim }, '注入 '), o.title || o.ref,
-              h('span', { style: { ...dim, ...mono } }, '  ' + o.chars + ' 字'))),
+              h('span', { style: { ...dim, ...mono } }, '  ' + Number(o.tok || 0).toLocaleString('en-US') + ' token'))),
             !(data.candidates || []).length && !(data.outputs || []).length
               ? h('div', { style: dim }, '本轮无召回记录') : null,
           ),
@@ -444,7 +476,7 @@ window.__ModuleLoader__.load({
                   h('td', { style: td }, String(t.turn ?? '')),
                   h('td', { style: { ...td, ...mono } }, t.name),
                   h('td', { style: { ...td, ...mono, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t.args),
-                  h('td', { style: td }, t.bytes + ' 字'),
+                  h('td', { style: td }, Number(t.tok || 0).toLocaleString('en-US') + ' token'),
                   h('td', { style: td }, t.found ? tag('命中', '#3fb950') : tag('空', '#9aa4b2')),
                 ))))
             : h('div', { style: dim }, '本轮无工具检索'),

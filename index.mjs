@@ -1,9 +1,7 @@
 // 世界书监控插件 · 宿主侧
-// 数据全部来自官方接口：getPlayMaterial / readWorldbookRecall / readModelRequests / getHistory
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+// 数据全部来自公开接口：getPlayMaterial / readWorldbookRecall / readModelRequests / getHistory /
+// readWorldbook / listCards / getGameCardId。不读 Tavern 数据目录，不碰人物卡文件。
 import { matchesEntry, primaryKeysOf, secondaryKeysOf, bm25Document } from './matcher.mjs'
-import { dirname, join, resolve } from 'node:path'
 export const name = 'tavern-plugin-wbmonitor'
 export const inject = ['tavern']
 
@@ -11,35 +9,31 @@ const norm = v => String(v ?? '').normalize('NFKC').trim().toLowerCase()
 // 标题比对用的键：去空白 + NFKC，供补送与面板共用
 const keyTitle = v => String(v || '').normalize('NFKC').replace(/\s+/g, '')
 
-// ── 直接读文件：卡内嵌世界书与独立世界书都在数据根下，不必绕接口 ──────────
-const DATA_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-
-function readJsonSafe(file) {
-  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
+// 卡内嵌世界书：走公开接口取卡 id 再读世界书，不直接读 resources/cards 下的文件。
+// 本局绑定的卡取不到时，用卡名在卡片库里反查 id。
+async function loadCardBook(ctx, gameId, cardName) {
+  let id = await ctx.tavern.getGameCardId({ gameId }).catch(() => null)
+  if (!id) {
+    const cards = await ctx.tavern.listCards().catch(() => null)
+    const hit = (Array.isArray(cards) ? cards : []).find(c => keyTitle(c?.name) === keyTitle(cardName))
+    id = hit?.id || null
+  }
+  if (!id) return { entries: [], source: '' }
+  const book = await ctx.tavern.readWorldbook({ card: id }).catch(() => null)
+  return { entries: Array.isArray(book?.entries) ? book.entries : [], source: String(book?.name || id) }
+}
+// 与宿主 estimateWorldBookTokens 同算法：ASCII 4 字算 1 token，其它 0.6 token/字
+function estimateTokens(value) {
+  const text = String(value || '')
+  let ascii = 0, other = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 128) ascii++
+    else { other++; if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) { const next = text.charCodeAt(i + 1); if (next >= 0xDC00 && next <= 0xDFFF) i++ } }
+  }
+  return Math.ceil(ascii / 4 + other * 0.6)
 }
 
-// 卡内嵌世界书：优先用会话的卡路径，退化到卡名；两者都试 cards/ 与 resources/cards/
-function loadCardBookEntries(cardPath, cardName) {
-  const list = []
-  const push = x => { if (x && !list.includes(x)) list.push(x) }
-  const p = String(cardPath || '').trim()
-  if (p) {
-    if (/^[A-Za-z]:[\\\\/]/.test(p) || p.startsWith('/')) push(p)
-    else if (p.startsWith('cards/')) push(join(DATA_ROOT, 'resources', p))
-    else push(join(DATA_ROOT, 'resources', 'cards', p))
-    if (!p.endsWith('.json')) push(join(DATA_ROOT, 'resources', 'cards', p + '.json'))
-  }
-  const title = String(cardName || '').trim()
-  if (title) push(join(DATA_ROOT, 'resources', 'cards', title + '.json'))
-  for (const file of list) {
-    const doc = readJsonSafe(file)
-    if (!doc) continue
-    const raw = doc.raw || doc
-    const entries = raw?.data?.character_book?.entries || raw?.character_book?.entries || []
-    if (entries.length) return { entries, file }
-  }
-  return { entries: [], file: '' }
-}
 function textOf(message) {
   const c = message?.content
   if (typeof c === 'string') return c
@@ -78,8 +72,12 @@ function cleanPlayerInput(text) {
 }
 
 function collectTools(requests) {
+  // 同一个 toolCallId 会出现在多个 step 的请求里（每个 step 都带前面的历史），按 id 去重
+  const seenCall = new Set()
   const rows = []
   for (const item of Array.isArray(requests) ? requests : []) {
+    // 只统计正文请求：候选生成、后台结算阶段的工具调用是宿主流程的一部分，不算模型主动检索
+    if (!/foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || ''))) continue
     const messages = item?.request?.messages
     if (!Array.isArray(messages)) continue
     // 记下每条调用的 callId，结果按 callId 配对；两种形态都要认：
@@ -96,6 +94,8 @@ function collectTools(requests) {
         ...legacy.map(call => ({ id: call?.id || '', name: call?.function?.name || call?.name || '', args: call?.function?.arguments ?? call?.arguments ?? '' })),
       ]
       for (const call of calls) {
+        if (call.id && seenCall.has(String(call.id))) continue
+        if (call.id) seenCall.add(String(call.id))
         if (!call.name) continue
         const row = { turn: item?.turn ?? null, name: String(call.name), args: call.args, result: null }
         if (call.id) byCallId.set(String(call.id), row)
@@ -116,6 +116,7 @@ function collectTools(requests) {
       name: row.name,
       args: String(row.args || '').slice(0, 300),
       bytes: row.result ? row.result.length : 0,
+      tok: row.result ? estimateTokens(row.result) : 0,
       found: row.result ? !/没有匹配的世界书条目/.test(row.result) : false,
       snippet: row.result ? row.result.slice(0, 200) : '',
       resultText: row.result ? row.result.slice(0, 4000) : '',
@@ -208,37 +209,62 @@ function splitInjectedSections(block, pluginTitles, constantTitles) {
   const text = String(block || '')
   if (!text) return []
   const marks = []
+  const allowed = pluginTitles instanceof Set ? pluginTitles : null
+  // 先收插件段：它们的位置决定后文 official 标记的取舍
+  for (const m of text.matchAll(/(?:^|\n)\[([^\]\n]{1,80})\][ \u3000]/g)) {
+    const title = String(m[1] || '').trim()
+    // 只认本轮插件真的补送过的标题，避免正文里的方括号被误判成插件条目
+    // NFKC 会把全角（）转成半角()，去后缀的正则必须两种括号都认，否则永远匹配不上
+    const base = title.normalize('NFKC').replace(/\s+/g, '').replace(/[（(]\d+\/[0-9]+[）)]$/, '')
+    if (allowed && !allowed.has(title.normalize('NFKC').replace(/\s+/g, '')) && !allowed.has(base)) continue
+    marks.push({ index: m.index + (m[0].startsWith('\n') ? 1 : 0), source: 'plugin', kind: 'entry', title })
+  }
+  marks.sort((a, b) => a.index - b.index)
+  // 插件段的正文里可能整段都是【】小标题（资料条目常见写法）。
+  // 落在插件段区间内的【】必须当正文，否则会把一段正文切成一堆几十字的碎片。
+  const pluginStart = marks.filter(m => m.source === 'plugin').map(m => m.index)
+  const inPlugin = index => {
+    for (let i = 0; i < pluginStart.length; i++) {
+      if (index > pluginStart[i] && (i + 1 >= pluginStart.length || index < pluginStart[i + 1])) return true
+      if (index === pluginStart[i]) return true
+    }
+    return false
+  }
   for (const m of text.matchAll(/(?:^|\n)【([^】\n]{1,80})】/g)) {
+    const index = m.index + (m[0].startsWith('\n') ? 1 : 0)
+    if (inPlugin(index)) continue
     const raw = String(m[1] || '').trim()
     const isBook = /^世界书[ ·]*/.test(raw)
     marks.push({
-      index: m.index + (m[0].startsWith('\n') ? 1 : 0),
+      index,
       source: 'official',
       kind: isBook ? 'entry' : 'block',
       title: isBook ? raw.replace(/^世界书[ ·]*/, '').trim() : raw,
     })
   }
-  const allowed = pluginTitles instanceof Set ? pluginTitles : null
-  for (const m of text.matchAll(/(?:^|\n)\[([^\]\n]{1,80})\][ \u3000]/g)) {
-    const title = String(m[1] || '').trim()
-    // 只认本轮插件真的补送过的标题，避免正文里的方括号被误判成插件条目
-    if (allowed && !allowed.has(title.normalize('NFKC').replace(/\s+/g, ''))) continue
-    marks.push({ index: m.index + (m[0].startsWith('\n') ? 1 : 0), source: 'plugin', kind: 'entry', title })
-  }
   marks.sort((a, b) => a.index - b.index)
   const dedup = marks.filter((m, i) => i === 0 || m.index !== marks[i - 1].index)
   const constant = constantTitles instanceof Set ? constantTitles : new Set()
   return dedup.map((m, i) => {
-    const end = i + 1 < dedup.length ? dedup[i + 1].index : text.length
+    let end = i + 1 < dedup.length ? dedup[i + 1].index : text.length
+    // 插件段落没有结尾标记，靠「空行 + 下一个标签」收口；否则最后一段会把后面的提示词全算进来
+    if (m.source === 'plugin') {
+      const tail = text.slice(m.index, end)
+      const cut = tail.search(/\n\n</)
+      if (cut > 0) end = m.index + cut
+    }
     const body = text.slice(m.index, end).trim()
-    const key = String(m.title || '').normalize('NFKC').replace(/\s+/g, '')
+    // 分片标题（如「林墨仪cos库（1/5）」）归并回原条目名，后续比对与显示都用原名
+    const shardTitle = String(m.title || '').replace(/[（(]\d+\/[0-9]+[）)]$/, '')
+    const key = shardTitle.normalize('NFKC').replace(/\s+/g, '')
     return {
       source: m.source,
       kind: m.kind,
       // 常驻（蓝灯）与宿主结构块都不算「绿灯条目」，面板统计时排除
       constant: m.kind !== 'entry' || constant.has(key),
-      title: m.title,
+      title: shardTitle,
       chars: body.length,
+      tok: estimateTokens(body),
       text: body.slice(0, 1200),
     }
   })
@@ -274,7 +300,10 @@ async function openingText(ctx, gameId) {
 
 export function apply(ctx) {
   // ── 补充命中（原 wbpersist，已并入本插件） ──────────────────────────
-  const PERSIST_DEFAULTS = { enabled: true, scanDepth: 4, maxEntries: 5 }
+  // 缓存键统一入口：turn 缺失时不能一边当 0 一边当空串，否则同一轮算出的结果会因为键不一致被丢弃
+  const keyOf = (gameId, turn) => String(gameId || '') + '|' + String(Number(turn) || 0)
+  const PERSIST_DEFAULTS = { enabled: true, scanDepth: 2, budget: 35000 }
+  const BUDGET_MAX = 60000
   const readPersist = async () => {
     const data = await ctx.tavern.readPluginData().catch(() => null)
     return { ...PERSIST_DEFAULTS, ...(data && typeof data === 'object' ? data : {}) }
@@ -286,6 +315,8 @@ export function apply(ctx) {
     // 深度按「消息条数」计，与 DSH Tavern 的条目 scanDepth 同单位。旧配置存的是轮数（scanRounds），读入时 ×2 迁移。
     const depthValue = Number.isFinite(Number(p.scanDepth)) ? Number(p.scanDepth) : (Number.isFinite(Number(p.scanRounds)) ? Number(p.scanRounds) * 2 : null)
     if (depthValue !== null) out.scanDepth = Math.max(0, Math.min(20, Math.trunc(depthValue)))
+    // 单轮补送预算：token 计，0 表示一条都不补，硬上限 60000
+    if (Number.isFinite(Number(p.budget))) out.budget = Math.max(0, Math.min(BUDGET_MAX, Math.trunc(Number(p.budget))))
     return out
   }
 
@@ -299,40 +330,92 @@ export function apply(ctx) {
 
   if (typeof ctx.tavern.worldbookSource === 'function') {
     const computePersist = async ({ gameId, turn, input } = {}) => {
-        if (!gameId) return []
+        if (!gameId) return { items: [], hostPickSet: null }
         const cfg = await readPersist()
-        if (!cfg.enabled) return []
+        if (!cfg.enabled) return { items: [], hostPickSet: null }
 
         const material = await ctx.tavern.getPlayMaterial({ gameId }).catch(() => null)
         const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
-        if (!pool.length) return []
+        if (!pool.length) return { items: [], hostPickSet: null }
 
         const inputText = cleanPlayerInput(String(input || ''))
         const round = Number.isFinite(turn) ? Number(turn) : 0
         // 深度按消息条数，开场白与每轮正文一视同仁地参与窗口滚动：
         // 0 楼是开场白，之后每轮占「玩家输入 + 助手正文」两条，本轮输入永远在窗口末尾。
         // getHistory 只拿得到助手正文，所以玩家那条用空串占位——它占额度、不贡献关键词。
-        const depth = Math.max(0, Math.min(20, Number(cfg.scanDepth) || 0))
-        let scan = ''
-        if (depth > 0) {
-          // depth = 0 表示一条也不扫（连本轮输入都不扫），补送因此不会触发
+        //
+        // 命中判定与宿主一致：每条用自己的 scanDepth（缺省落到这里的设置值，作用等同世界书的
+        // 默认深度）。所以窗口按「全卡最大深度」一次拼好，再按每条需要的深度切片。
+        // 深度映射：material.worldbookEntries 是精简投影，不含 scanDepth；
+        // 每条自己的深度只在卡世界书里，用 readWorldbook 读一次建表。
+        const cardName = String((await ctx.tavern.getCard({ gameId }).catch(() => null))?.name || '')
+        const cardBook = await loadCardBook(ctx, gameId, cardName).catch(() => ({ entries: [], source: '' }))
+        const depthByTitle = new Map()
+        for (const item of (cardBook.entries || [])) {
+          const raw = Number(item?.scanDepth ?? item?.extensions?.scan_depth)
+          if (!Number.isFinite(raw)) continue
+          const kt = keyTitle(String(item?.title ?? item?.comment ?? ''))
+          if (kt) depthByTitle.set(kt, Math.max(0, Math.min(20, Math.trunc(raw))))
+        }
+        const defaultDepth = Math.max(0, Math.min(20, Number(cfg.scanDepth) || 0))
+        // 与宿主一致：条目自己有 scanDepth 就用它，没有才落到世界书默认（这里的设置值）
+        const depthOf = entry => {
+          const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
+          if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
+          const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
+          if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
+          return defaultDepth
+        }
+        const maxDepth = pool.reduce((acc, entry) => Math.max(acc, depthOf(entry)), defaultDepth)
+        const scanCache = new Map()
+        const scanFor = entry => {
+          if (maxDepth <= 0) return ''
+          const d = depthOf(entry)
+          // depth = 0 表示这一条不扫任何文本（连本轮输入都不扫），补送因此不会为它触发
+          if (!d) return ''
+          let text = scanCache.get(d)
+          if (text === undefined) {
+            // 先滤掉玩家输入占位再截取：深度 = 最多扫最近 N 段有内容的文本，
+            // 否则占位会白占名额（深度 3 只扫到 2 段）。
+            text = scanWindow.filter(v => v !== '').slice(-d).join('\n')
+            scanCache.set(d, text)
+          }
+          return text
+        }
+        let scanWindow = []
+        // 宿主口径的窗口：worldbookScanMessages() 会把 greeting 整条滤掉，所以这份既不含开场白，
+        // 也不含 getHistory 里那一条「回合 1 = 开场白」的历史行（否则等于绕回来又把它算进去）
+        let hostWindow = []
+        if (maxDepth > 0) {
           const window = []
+          const history = []
+          const hostHistory = []
           const opening = await openingText(ctx, gameId)
           if (opening) window.push(opening)
-          if (depth > 1 && round > 1) {
+          if (maxDepth > 1 && round > 1) {
             const to = round - 1
-            const needTurns = Math.max(0, Math.ceil((depth - 1) / 2))
+            const needTurns = Math.max(0, Math.ceil((maxDepth - 1) / 2))
             const from = Math.max(1, round - needTurns)
             if (needTurns > 0 && to >= from) {
               const rows = await ctx.tavern.getHistory({ gameId, from, to }).catch(() => null)
+              // 开场白用前缀比对：历史里那条正文常带 mvu-status、变量回灌等附加内容，
+              // 和卡片 first_mes 不会逐字相等，只比全文会漏判，等于又把 greeting 算进宿主窗口
+              const openingHead = opening ? opening.trim().slice(0, 120) : ''
               for (const row of (Array.isArray(rows) ? rows : [])) {
-                window.push('')
-                window.push(historyText([row]))
+                const body = historyText([row])
+                const flat = body.trim()
+                history.push('')
+                history.push(body)
+                if (openingHead && flat.startsWith(openingHead)) continue   // 开场白不算宿主的历史正文
+                hostHistory.push('')
+                hostHistory.push(body)
               }
             }
           }
+          window.push(...history)
           window.push(inputText)
-          scan = window.slice(-depth).filter(v => v !== '').join('\n')
+          scanWindow = window
+          hostWindow = [...hostHistory, inputText]
         }
 
         // 去重：主用投影阶段产物 activatedWorldbookTitles（早于本次回调可用）；
@@ -359,7 +442,6 @@ export function apply(ctx) {
           return false
         }
 
-        if (!(cfg.maxEntries > 0)) return []
 
         // 先筛出「命中 且 官方本轮没送」的条目，再按 BM25 得分降序取前 N
         const eligible = []
@@ -376,16 +458,14 @@ export function apply(ctx) {
           const content = String(entry?.content ?? '')
           if (!content.trim()) continue
           if (servedHit(title)) continue
-          if (!matchesEntry(entry, scan)) continue
-          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content) })
+          if (!matchesEntry(entry, scanFor(entry))) continue
+          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content), raw: entry })
         }
 
         // 卡内世界书里、本局池没有的条目（开局快照未同步）官方永远不会召回，这里按同一套规则补上
         try {
-          const cardPath = await ctx.tavern.getGameCardId({ gameId }).catch(() => null)
-          const cardName = String((await ctx.tavern.getCard({ gameId }).catch(() => null))?.name || '')
           {
-            const list = loadCardBookEntries(cardPath, cardName).entries
+            const list = cardBook.entries || []
             const inPool = new Set(pool.map(e => keyTitle(String(e?.title ?? e?.comment ?? e?.name ?? ''))))
             for (const entry of list) {
               const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
@@ -396,16 +476,81 @@ export function apply(ctx) {
               const content = String(entry?.content ?? '')
               if (!content.trim()) continue
               if (servedHit(title)) continue
-              if (!matchesEntry(entry, scan)) continue
-              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content) })
+              if (!matchesEntry(entry, scanFor(entry))) continue
+              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content), raw: entry })
             }
           }
         } catch { /* 读不到卡世界书时按原逻辑走 */ }
-        if (!eligible.length) return []
-        if (eligible.length === 1) return eligible
+
+          // 宿主本轮会送哪几条：在回调里拿不到（activatedWorldbookTitles 与召回日志都还没落盘），
+          // 只能按宿主真实口径复算一遍。四个关键点都必须和 worldbook-auto-injection.js 对齐：
+          //   ① 命中用「不含开场白的窗口 + 各条自己的深度」重算——插件自己的命中集含开场白带来的词，
+          //      范围比宿主宽得多，直接拿它当候选会让宿主已送的条目被误判成「没送」
+          //   ② 语料是「全部池条目」，不是命中条目——IDF 依赖语料条数
+          //   ③ 查询文本同样排除开场白
+          //   ④ 取前 5 条、累计 token 不超 8192
+          // 任何一条不对，都会出现「插件以为宿主不送 → 又补一遍」的重复注入。
+          const hostPickSet = (() => {
+            // 复算宿主必须用宿主的深度基准：世界书级 scan_depth，缺省 2。
+            // 不能复用插件的设置值——那是插件自己的补送范围，与宿主无关。
+            const HOST_DEFAULT_DEPTH = 2
+            const hostDepthOf = entry => {
+              const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
+              if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
+              const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
+              if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
+              return HOST_DEFAULT_DEPTH
+            }
+            const hostTextOf = depth => hostWindow.filter(v => v !== '').slice(-depth).join('\n')
+            const textCache = new Map()
+            const hostHit = []
+            for (const entry of pool) {
+              if (entry?.constant === true) continue
+              if (entry?.enabled === false) continue
+              const title = String(entry?.title ?? entry?.comment ?? '')
+              if (!title || isMvuTitle(title) || isForeignTitle(title)) continue
+              if (!String(entry?.content ?? '').trim()) continue
+              const d = hostDepthOf(entry)
+              if (!d) continue
+              let text = textCache.get(d)
+              if (text === undefined) { text = hostTextOf(d); textCache.set(d, text) }
+              if (!text) continue
+              if (!matchesEntry(entry, text)) continue
+              hostHit.push({ entry, depth: d })
+            }
+            if (!hostHit.length || !pool.length) return new Set()
+            // 语料取全池，候选限定为上面这套宿主口径的命中集
+            const docs = pool.map(item => bm25Document(item, String(item?.title ?? item?.comment ?? ''), String(item?.content ?? '')))
+            const hostCorpus = buildBm25Index(docs)
+            const indexOf = new Map(pool.map((item, i) => [item, i]))
+            // 宿主只在命中超过 1 条时才算分；单条命中 query 为空，分数恒为 0 但仍会送出它
+            const hostScores = hostHit.length > 1
+              ? bm25Scores(new Set(tokenizeBigram(hostTextOf(Math.max(1, ...hostHit.map(h => h.depth))))), hostCorpus)
+              : null
+            const order = hostHit
+              .map(({ entry }) => ({ entry, score: hostScores ? (hostScores[indexOf.get(entry)] || 0) : 0 }))
+              .sort((a, b) => b.score - a.score)
+            const picked = new Set()
+            let used = 0
+            for (const { entry } of order) {
+              if (picked.size >= HOST_PICK) break
+              const title = String(entry?.title ?? entry?.comment ?? '')
+              const cost = estimateTokens(title) + estimateTokens(String(entry?.content ?? '')) + 2
+              if (used + cost > HOST_BUDGET) continue
+              picked.add(keyTitle(title))
+              used += cost
+            }
+            return picked
+          })()
+
+          if (!eligible.length) return { items: [], hostPickSet }
+          if (eligible.length === 1) return { items: eligible, hostPickSet }
 
           const corpus = buildBm25Index(eligible.map(e => e.bm25))
-          const scores = bm25Scores(new Set(tokenizeBigram(scan)), corpus)
+          // 命中按各条自己的深度，得分统一用设置的默认深度：分数是排序用的，
+          // 必须同一把尺，否则深度大的条目会因为查询词多而系统性占优。
+          const scoreText = scanWindow.filter(v => v !== '').slice(-defaultDepth).join('\n')
+          const scores = scoreText ? bm25Scores(new Set(tokenizeBigram(scoreText)), corpus) : new Float64Array(eligible.length)
           const ranked = eligible
             .map((e, i) => ({ e, score: scores[i] || 0 }))
             // 同分按条目 order 升序：卡若用 order 表达优先级（如「序幕·时间锁」order=2），补送要尊重它
@@ -418,16 +563,27 @@ export function apply(ctx) {
                 turn: round,
                 at: Date.now(),
                 items: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10 })),
+                // 诊断：宿主复算结果（会被排除出补送的条目）与窗口内容，用于核对去重为何生效/失效
+                hostPick: Array.from(hostPickSet || []),
+                hostWindowLen: hostWindow.filter(v => v !== '').length,
+                hostSample: hostWindow.filter(v => v !== '').map(v => v.slice(0, 60)),
+                openingHead: (await openingText(ctx, gameId)).trim().slice(0, 60),
+                inputText: String(inputText || '').slice(0, 120),
+                depthDefault: defaultDepth,
+                depthMax: maxDepth,
               },
             },
           }).catch(() => null)
-          return ranked.map(x => x.e)
+          return { items: ranked.map(x => x.e), hostPickSet }
     }
 
     // 四个来源共享一次计算：命中少时只有第一片返回条目，其余返回空、不会产生多余 section
     let persistCache = { key: '', promise: null, ranked: null }
+    // 装箱结果单独存：persistCache 在 getPersist 里是整体替换写入的，放一起会被冲掉，
+    // 导致 20 个 turnSection 段各自重算一遍装箱
+    let packedCache = { key: '', value: null }
     const getPersist = context => {
-      const key = String(context?.gameId || '') + '|' + String(context?.turn || '')
+      const key = keyOf(context?.gameId, context?.turn)
       if (persistCache.ranked && persistCache.key === key) return Promise.resolve(persistCache.ranked)
       if (persistCache.promise && persistCache.key === key) return persistCache.promise
       const promise = computePersist(context).then(list => {
@@ -438,20 +594,133 @@ export function apply(ctx) {
       return promise
     }
 
-    // 宿主对单个来源限 20 条，来源数量不限：分片注册，四片合计上限 80 条
-    const SHARDS = 4
-    for (let i = 0; i < SHARDS; i++) {
-      ctx.tavern.worldbookSource({
+    // 宿主的两个上限（plugin-api.js：MAX_WORLDBOOK_ENTRY=4000、MAX_SECTION_TEXT=8000）：
+    //   ① 单条 content 超过 4000 字会被 slice 掉；
+    //   ② 一个来源里所有条目拼成的整段超过 8000 字会被 slice 掉，连条目边界都断在半句。
+    // 补送走 turnSection 而不是 worldbookSource：后者把内容当「世界书条目」校验，
+    // 单条 content 会被 slice(0, 4000) 砍断；turnSection 是「本轮上下文段落」，
+    // 只有整段 8000 字上限，没有单条上限。长条目因此只需按段切，不必切成碎块。
+    // 段数不设成"刚好够用"：注册的空段落返回空字符串，不产生 section、不进 prompt、不占 token。
+    // 所以按最坏情况定（一轮命中 30 条、合计 8 万字级别），20 段 = 156,000 字容量。
+    const SECTIONS = 20
+    const CHUNK = 7800        // 每段正文字数，留 200 字给标题与段间换行
+    const packSections = (list, budget) => {
+      // 不按条数设上限：命中的条目全部进入装箱，由预算与段落容量决定实际能送多少
+      const picked = Array.isArray(list) ? list : []
+      // 先把每条切成片并算出整条总 token：预算按「整条」判断，避免长条目被切成残缺的几片
+      const entries = []
+      for (const entry of picked) {
+        const content = String(entry?.content ?? '').trim()
+        const title = String(entry?.title ?? '')
+        if (!content) continue
+        const parts = []
+        if (content.length <= CHUNK) parts.push({ title, content })
+        else {
+          const count = Math.ceil(content.length / CHUNK)
+          for (let i = 0; i < count; i++) parts.push({ title: title + '（' + (i + 1) + '/' + count + '）', content: content.slice(i * CHUNK, (i + 1) * CHUNK) })
+        }
+        const tok = parts.reduce((a, p) => a + estimateTokens(p.title + '\n' + p.content) + 2, 0)
+        entries.push({ src: title, parts, tok })
+      }
+      const sections = Array.from({ length: SECTIONS }, () => [])
+      let index = 0, used = 0, usedTok = 0
+      const sent = new Set(), dropped = []
+      // 试排：不改状态地模拟这一条全部片能否装进剩余段落，装不下就整条放弃
+      const tryPlace = parts => {
+        let probeIndex = index, probeUsed = used
+        for (const part of parts) {
+          const cost = part.content.length + part.title.length + 8
+          if (probeUsed + cost > CHUNK && sections[probeIndex].length) { probeIndex++; probeUsed = 0 }
+          if (probeIndex >= SECTIONS) return null
+          probeUsed += cost
+        }
+        return { probeIndex, probeUsed }
+      }
+      for (const entry of entries) {
+        // 预算闸门：整条放不下就跳过，继续看后面更小的条目，不中断
+        // 预算是硬闸门：0 就是 0，不是不限。任何条目都放不进去时全部跳过。
+        if (usedTok + entry.tok > budget) {
+          dropped.push({ title: entry.src, reason: 'budget', need: entry.tok })
+          continue
+        }
+        // 段落容量闸门：同样按整条判断
+        const spot = tryPlace(entry.parts)
+        if (!spot) {
+          dropped.push({ title: entry.src, reason: 'capacity', need: entry.tok })
+          continue
+        }
+        index = spot.probeIndex
+        used = spot.probeUsed
+        // 正式压入：试排已确认这一条全部片装得下，这里按同样的推进方式落位
+        for (const part of entry.parts) {
+          const cost = part.content.length + part.title.length + 8
+          if (used + cost > CHUNK && sections[index].length) { index++; used = 0 }
+          sections[index].push(part)
+          used += cost
+        }
+        usedTok += entry.tok
+        sent.add(entry.src)
+      }
+      return {
+        sections: sections.map(items => items.map(b => (b.title ? '[' + b.title + '] ' : '') + b.content).join('\n\n')),
+        sent: Array.from(sent),
+        dropped,
+        usedTok,
+        budget,
+        capacity: SECTIONS * CHUNK,
+      }
+    }
+    // 宿主本轮会送哪几条，插件在回调里拿不到（activatedWorldbookTitles 与召回日志都还没产生），
+    // 所以按宿主规则自己复算：BM25 降序 → 取前 HOST_PICK 条 → 累计 token 不超预算。
+    // 补送只补这个集合之外的条目，避免把宿主已经送出的条目再补一遍。
+    const HOST_PICK = 5
+    const HOST_BUDGET = 8192
+    const hostWillPick = list => {
+      const picked = new Set()
+      let used = 0
+      for (const item of list) {
+        if (picked.size >= HOST_PICK) break
+        const cost = estimateTokens(item.content) + estimateTokens(item.title)
+        if (used + cost > HOST_BUDGET) continue
+        picked.add(keyTitle(item.title))
+        used += cost
+      }
+      return picked
+    }
+    const getShards = context => {
+      // 缓存键统一由 keyOf 生成：turn 缺失时不能一边当 0 一边当空串，否则同一轮算出的
+      // 去重集合会因为键不一致而被丢弃，退回旧近似算法，重复注入就回来了。
+      const key = keyOf(context?.gameId, context?.turn)
+      if (packedCache.value && packedCache.key === key) return Promise.resolve(packedCache.value)
+      if (packedCache.pending && packedCache.key === key) return packedCache.pending
+      const promise = (async () => {
+        const cfg = await readPersist()
+        // computePersist 把去重集合和条目一起返回，不经过任何中间缓存——缓存会被整体替换冲掉
+        const result = await getPersist(context)
+        const list = Array.isArray(result?.items) ? result.items : []
+        const hostSet = result?.hostPickSet instanceof Set ? result.hostPickSet : hostWillPick(list)
+        const rest = list.filter(item => !hostSet.has(keyTitle(item.title)))
+        const packed = packSections(rest, Math.max(0, Number(cfg.budget) || 0))
+        // 记下本轮实际送出与因容量丢弃的条目，供面板显示
+        await ctx.tavern.savePluginData({
+          data: { ...(await readPersist()), lastPacked: { sent: packed.sent, dropped: packed.dropped, usedTok: packed.usedTok, budget: packed.budget, capacity: packed.capacity } },
+        }).catch(() => null)
+        packedCache = { key, value: packed, pending: null }
+        return packed
+      })()
+      packedCache = { key, value: null, pending: promise }
+      return promise
+    }
+
+    for (let i = 0; i < SECTIONS; i++) {
+      ctx.tavern.turnSection({
         name: 'wbpersist' + (i + 1),
-        entries: async (context = {}) => {
-          if (!context.gameId) return []
+        text: async (context = {}) => {
+          if (!context.gameId) return ''
           const cfg = await readPersist()
-          if (!cfg.enabled) return []
-          const list = await getPersist(context)
-          const total = Math.min(Math.max(0, Number(cfg.maxEntries) || 0), SHARDS * 20)
-          const start = i * 20
-          if (start >= total || start >= list.length) return []
-          return list.slice(start, Math.min(start + 20, total))
+          if (!cfg.enabled) return ''
+          const packed = await getShards(context)
+          return (packed?.sections || [])[i] || ''
         },
       })
     }
@@ -567,6 +836,21 @@ export function apply(ctx) {
       }
     }
 
+    const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
+    // 插件补送走 turnSection，内容不在 <lorebook_activated> 里，必须单独从请求全文认。
+    // 这几项要早于条目判定，才能让「在上下文内」把插件补送的条目算成已送达。
+    const persistForSplit = await ctx.tavern.readPluginData().catch(() => null)
+    const sentTitles = new Set(((persistForSplit?.lastSent?.items) || []).map(it => String(it?.title || '').normalize('NFKC').replace(/\s+/g, '')).filter(Boolean))
+    const constantTitles = new Set(pool.filter(e => e?.constant === true).map(e => keyTitle(e?.title ?? e?.comment ?? e?.name)).filter(Boolean))
+    const foregroundText = messages.map(textOf).join(String.fromCharCode(10))
+    const pluginSections = sentTitles.size
+      ? splitInjectedSections(foregroundText, sentTitles, constantTitles).filter(s => s.source === 'plugin')
+      : []
+    for (const s of pluginSections) {
+      const t = String(s.title || '').trim()
+      if (t && !injectedTitles.includes(t)) injectedTitles.push(t)
+    }
+    const pluginHay = pluginSections.map(s => String(s.text || '')).join('')
     const tools = collectTools(list)
     const turnTools = tools.filter(t => (Number.isFinite(turn) ? t.turn === turn : true))
     const toolHay = turnTools.map(t => t.resultText).join('\n')
@@ -577,7 +861,6 @@ export function apply(ctx) {
       if (k) injectedCounts.set(k, (injectedCounts.get(k) || 0) + 1)
     }
 
-    const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
     let theory = []
     for (let idx = 0; idx < pool.length; idx++) {
       const entry = pool[idx]
@@ -601,7 +884,8 @@ export function apply(ctx) {
       // 插件（worldbookSource）送来的条目：召回没派人、也不是常驻，但正文确实出现在本轮请求里
       const bodySnippet = String(entry?.content || '').replace(/\s+/g, '').slice(0, 24)
       // 只在注入段里找，避免命中预设【设定集】里同名人物的描述
-      const bodyHit = bodySnippet.length >= 8 && injectedBlock.replace(/\s+/g, '').includes(bodySnippet)
+      // 只在注入段与插件补送段里找，避免命中预设【设定集】里同名人物的描述
+      const bodyHit = bodySnippet.length >= 8 && (injectedBlock + pluginHay).replace(/\s+/g, '').includes(bodySnippet)
       const servedByPlugin = bodyHit && !inOutput && entry?.constant !== true && !isForeignTitle(entry?.title)
       const injectedTimes = [...injectedCounts.entries()].reduce((acc, [t, n]) => {
         if (!t || !k) return acc
@@ -640,6 +924,10 @@ export function apply(ctx) {
         servedByPlugin,
         bodyHit,
         isTemp: isForeignTitle(entry?.title),
+        // 卡内正文长度：分片补送时按整条原文算，不按单片算
+        chars: String(entry?.content || '').length,
+        // 卡内正文的 token 估算，与宿主 estimateWorldBookTokens 同算法
+        tok: estimateTokens(entry?.content || ''),
         score: scoreByRef.get(ref) ?? scoreByTitleMap.get(keyTitle(title)) ?? null,
         injectedTimes,
         reason: (diag?.reason ?? '') || (inOutput ? 'output' : (inCandidate ? 'candidate' : '')),
@@ -673,9 +961,9 @@ export function apply(ctx) {
     try {
       const cardPath = await ctx.tavern.getGameCardId({ gameId }).catch(() => null)
       const cardName = String((await ctx.tavern.getCard({ gameId }).catch(() => null))?.name || '')
-      const loaded = loadCardBookEntries(cardPath, cardName)
+      const loaded = await loadCardBook(ctx, gameId, cardName)
       cardBookEntries = loaded.entries
-      cardBookFile = loaded.file
+      cardBookFile = loaded.source
       if (!cardBookEntries.length) cardBookError = '未找到卡内嵌世界书：cardPath=' + String(cardPath || '空') + '，cardName=' + cardName
     } catch (e) { cardBookEntries = []; cardBookError = String((e && e.message) || e) }
 
@@ -729,11 +1017,10 @@ export function apply(ctx) {
       else if (String(row.ref || '').startsWith('plugin:') || row.isTemp) tempCount++
       else standaloneCount++
     }
-    const persistForSplit = await ctx.tavern.readPluginData().catch(() => null)
-    const sentTitles = new Set(((persistForSplit?.lastSent?.items) || []).map(it => String(it?.title || '').normalize('NFKC').replace(/\s+/g, '')).filter(Boolean))
-    // 常驻（蓝灯）标题集合：切分时据此把常驻段排除在绿灯统计之外
-    const constantTitles = new Set(pool.filter(e => e?.constant === true).map(e => keyTitle(e?.title ?? e?.comment ?? e?.name)).filter(Boolean))
-    const injectedSections = splitInjectedSections(injectedBlock, sentTitles, constantTitles)
+    const injectedSections = [
+      ...splitInjectedSections(injectedBlock, null, constantTitles),
+      ...pluginSections,
+    ]
     const injectedDupes = (() => {
       const official = injectedSections.filter(s => s.source === 'official' && s.constant !== true)
       const out = []
@@ -745,7 +1032,7 @@ export function apply(ctx) {
           const ko = keyTitle(o.title)
           return ko && (ko === kp || ko.includes(kp) || kp.includes(ko))
         })
-        if (hit) out.push({ title: p.title, officialChars: hit.chars, pluginChars: p.chars, exact: hit.chars === p.chars })
+        if (hit) out.push({ title: p.title, officialChars: hit.chars, pluginChars: p.chars, officialTok: hit.tok || 0, pluginTok: p.tok || 0, exact: hit.chars === p.chars })
       }
       return out
     })()
@@ -778,6 +1065,9 @@ export function apply(ctx) {
       counts: log?.counts ?? null,
       scanSources: log?.scanSources ?? null,
       constantWorldbookChars: String(material?.constantWorldbookText || '').length,
+      // 常驻段与注入段的 token 估算，口径同宿主 estimateWorldBookTokens
+      constantWorldbookTok: estimateTokens(material?.constantWorldbookText || ''),
+      injectedTok: estimateTokens(injectedBlock),
       activatedTitles: material?.activatedWorldbookTitles ?? [],
       poolSize: pool.length,
       cardBookSize: cardBookEntries.length,
@@ -790,7 +1080,7 @@ export function apply(ctx) {
       theory,
       // 池来源：有开局快照的对局，池是本局快照，不随卡内世界书改动更新
       poolTitles: pool.map(e => String(e?.title ?? e?.comment ?? e?.name ?? '')).filter(Boolean),
-      outputs: outputs.map(o => ({ ref: o?.ref, title: o?.title, chars: String(o?.text || '').length })),
+      outputs: outputs.map(o => ({ ref: o?.ref, title: o?.title, chars: String(o?.text || '').length, tok: estimateTokens(o?.text || '') })),
       diagnostics: diagnostics.map(d => ({ ref: d?.ref, title: d?.title, reason: d?.reason })),
       injected: {
         titles: injectedTitles,
@@ -798,6 +1088,12 @@ export function apply(ctx) {
         head: injectedBlock.slice(0, 600),
         sections: injectedSections,
         dupes: injectedDupes,
+        // 本轮因预算或段落容量没送出去的命中条目（整条放弃，不会残缺）
+        dropped: Array.isArray(persistForSplit?.lastPacked?.dropped) ? persistForSplit.lastPacked.dropped : [],
+        capacity: Number(persistForSplit?.lastPacked?.capacity) || 0,
+        sentCount: Array.isArray(persistForSplit?.lastPacked?.sent) ? persistForSplit.lastPacked.sent.length : 0,
+        usedTok: Number(persistForSplit?.lastPacked?.usedTok) || 0,
+        budget: Number(persistForSplit?.lastPacked?.budget) || 0,
       },
       tools,
     }
