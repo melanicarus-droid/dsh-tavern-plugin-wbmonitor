@@ -2,6 +2,7 @@
 // 数据全部来自官方接口：getPlayMaterial / readWorldbookRecall / readModelRequests / getHistory
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { matchesEntry, primaryKeysOf, secondaryKeysOf, bm25Document } from './matcher.mjs'
 import { dirname, join, resolve } from 'node:path'
 export const name = 'tavern-plugin-wbmonitor'
 export const inject = ['tavern']
@@ -44,23 +45,6 @@ function textOf(message) {
   if (typeof c === 'string') return c
   if (Array.isArray(c)) return c.filter(b => b && b.type === 'text').map(b => String(b.text || '')).join('')
   return ''
-}
-
-function keysOf(entry) {
-  const k = entry?.primaryKeys ?? entry?.keys ?? entry?.key ?? []
-  const arr = Array.isArray(k) ? k : String(k || '').split(/[,，]/)
-  return arr.map(v => String(v || '').trim()).filter(Boolean)
-}
-
-function matchKeys(text, keys) {
-  const hay = norm(text)
-  const hits = []
-  for (const key of keys) {
-    const needle = norm(key)
-    if (!needle) continue
-    if (hay.includes(needle)) hits.push(key)
-  }
-  return hits
 }
 
 function sliceBetween(text, open, close) {
@@ -240,10 +224,30 @@ function historyText(rows) {
     .map(v => String(v || ''))
     .join('\n')
 }
+// 开场白正文（正文 0 楼）。补送判定必须把它算进去：玩家第一轮只说一句话时，
+// 开场白里出现的人物、地名也要能触发补送。优先取第 1 轮请求里实际使用的 assistant 首条
+// （能正确反映玩家选了哪个备选开场白），取不到时退回卡上的 first_mes。
+const openingCache = new Map()
+async function openingText(ctx, gameId) {
+  if (openingCache.has(gameId)) return openingCache.get(gameId)
+  let text = ''
+  const reqs = await ctx.tavern.readModelRequests({ gameId, turn: 1 }).catch(() => null)
+  const list = Array.isArray(reqs?.requests) ? reqs.requests : []
+  const foreground = list.find(item => /foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || ''))) || list[0]
+  const messages = Array.isArray(foreground?.request?.messages) ? foreground.request.messages : []
+  const first = messages[1]
+  if (first && String(first.role || '') === 'assistant') text = textOf(first)
+  if (!text) {
+    const card = await ctx.tavern.getCard({ gameId }).catch(() => null)
+    text = String(card?.first_mes ?? card?.data?.first_mes ?? '')
+  }
+  openingCache.set(gameId, text)
+  return text
+}
 
 export function apply(ctx) {
   // ── 补充命中（原 wbpersist，已并入本插件） ──────────────────────────
-  const PERSIST_DEFAULTS = { enabled: true, scanRounds: 2, maxEntries: 5 }
+  const PERSIST_DEFAULTS = { enabled: true, scanDepth: 4, maxEntries: 5 }
   const readPersist = async () => {
     const data = await ctx.tavern.readPluginData().catch(() => null)
     return { ...PERSIST_DEFAULTS, ...(data && typeof data === 'object' ? data : {}) }
@@ -252,8 +256,9 @@ export function apply(ctx) {
     const out = {}
     const p = input && typeof input === 'object' ? input : {}
     if (typeof p.enabled === 'boolean') out.enabled = p.enabled
-    if (Number.isFinite(Number(p.scanRounds))) out.scanRounds = Math.max(0, Math.min(3, Math.trunc(Number(p.scanRounds))))
-    if (Number.isFinite(Number(p.maxEntries))) out.maxEntries = Math.max(0, Math.min(80, Math.trunc(Number(p.maxEntries))))
+    // 深度按「消息条数」计，与 DSH Tavern 的条目 scanDepth 同单位。旧配置存的是轮数（scanRounds），读入时 ×2 迁移。
+    const depthValue = Number.isFinite(Number(p.scanDepth)) ? Number(p.scanDepth) : (Number.isFinite(Number(p.scanRounds)) ? Number(p.scanRounds) * 2 : null)
+    if (depthValue !== null) out.scanDepth = Math.max(0, Math.min(20, Math.trunc(depthValue)))
     return out
   }
 
@@ -275,18 +280,33 @@ export function apply(ctx) {
         const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
         if (!pool.length) return []
 
-        let scan = cleanPlayerInput(String(input || ''))
+        const inputText = cleanPlayerInput(String(input || ''))
         const round = Number.isFinite(turn) ? Number(turn) : 0
-        if (cfg.scanRounds > 0 && round > 1) {
-          const to = round - 1
-          const from = Math.max(1, round - cfg.scanRounds)
-          if (to >= from) {
-            const rows = await ctx.tavern.getHistory({ gameId, from, to }).catch(() => null)
-            const body = historyText(rows)
-            if (body) scan += '\n' + body
+        // 深度按消息条数，开场白与每轮正文一视同仁地参与窗口滚动：
+        // 0 楼是开场白，之后每轮占「玩家输入 + 助手正文」两条，本轮输入永远在窗口末尾。
+        // getHistory 只拿得到助手正文，所以玩家那条用空串占位——它占额度、不贡献关键词。
+        const depth = Math.max(0, Math.min(20, Number(cfg.scanDepth) || 0))
+        let scan = ''
+        if (depth > 0) {
+          // depth = 0 表示一条也不扫（连本轮输入都不扫），补送因此不会触发
+          const window = []
+          const opening = await openingText(ctx, gameId)
+          if (opening) window.push(opening)
+          if (depth > 1 && round > 1) {
+            const to = round - 1
+            const needTurns = Math.max(0, Math.ceil((depth - 1) / 2))
+            const from = Math.max(1, round - needTurns)
+            if (needTurns > 0 && to >= from) {
+              const rows = await ctx.tavern.getHistory({ gameId, from, to }).catch(() => null)
+              for (const row of (Array.isArray(rows) ? rows : [])) {
+                window.push('')
+                window.push(historyText([row]))
+              }
+            }
           }
+          window.push(inputText)
+          scan = window.slice(-depth).filter(v => v !== '').join('\n')
         }
-        if (!scan.trim()) return []
 
         // 去重：主用投影阶段产物 activatedWorldbookTitles（早于本次回调可用）；
         // 召回日志由 model-stream 在请求发出时才落盘，本轮读必为 null，只作兜底。
@@ -329,8 +349,8 @@ export function apply(ctx) {
           const content = String(entry?.content ?? '')
           if (!content.trim()) continue
           if (servedHit(title)) continue
-          if (!matchKeys(scan, keysOf(entry)).length) continue
-          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100) })
+          if (!matchesEntry(entry, scan)) continue
+          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content) })
         }
 
         // 卡内世界书里、本局池没有的条目（开局快照未同步）官方永远不会召回，这里按同一套规则补上
@@ -349,16 +369,15 @@ export function apply(ctx) {
               const content = String(entry?.content ?? '')
               if (!content.trim()) continue
               if (servedHit(title)) continue
-              const keys = Array.isArray(entry?.primaryKeys) ? entry.primaryKeys : (Array.isArray(entry?.keys) ? entry.keys : [])
-              if (!matchKeys(scan, keys).length) continue
-              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100) })
+              if (!matchesEntry(entry, scan)) continue
+              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content) })
             }
           }
         } catch { /* 读不到卡世界书时按原逻辑走 */ }
         if (!eligible.length) return []
         if (eligible.length === 1) return eligible
 
-          const corpus = buildBm25Index(eligible.map(e => e.content))
+          const corpus = buildBm25Index(eligible.map(e => e.bm25))
           const scores = bm25Scores(new Set(tokenizeBigram(scan)), corpus)
           const ranked = eligible
             .map((e, i) => ({ e, score: scores[i] || 0 }))
@@ -532,9 +551,9 @@ export function apply(ctx) {
       const entry = pool[idx]
       const ref = String(entry?.ref ?? entry?.id ?? ('wb#' + idx))
       const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
-      const keys = keysOf(entry)
-      const fromInput = matchKeys(playerInput, keys)
-      const fromPrev = matchKeys(prevBody + '\n' + greeting, keys)
+      const keys = primaryKeysOf(entry).concat(secondaryKeysOf(entry))
+      const fromInput = matchesEntry(entry, playerInput) ? keys : []
+      const fromPrev = matchesEntry(entry, prevBody + '\n' + greeting) ? keys : []
       const fromGreeting = []
       const diag = diagByRef.get(ref) || diagTitles.get(keyTitle(title))
       const inCandidate = candRefs.has(ref) || candTitles.has(keyTitle(title))
@@ -632,10 +651,10 @@ export function apply(ctx) {
     const inCardTitle = new Set()
     const makeCardRow = entry => {
       const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
-      const keys = Array.isArray(entry?.primaryKeys) ? entry.primaryKeys : (Array.isArray(entry?.keys) ? entry.keys : [])
+      const keys = primaryKeysOf(entry).concat(secondaryKeysOf(entry))
       // 卡内但不在本局世界书的条目也要照常算命中，否则命中来源永远是空
-      const fromInput = matchKeys(playerInput, keys)
-      const fromPrev = matchKeys(prevBody + '\n' + greeting, keys)
+      const fromInput = matchesEntry(entry, playerInput) ? keys : []
+      const fromPrev = matchesEntry(entry, prevBody + '\n' + greeting) ? keys : []
       return {
         ref: String(entry?.uid ?? entry?.ref ?? ('card:' + keyTitle(title))),
         title,

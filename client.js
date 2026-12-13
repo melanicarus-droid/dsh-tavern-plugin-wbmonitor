@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
       useEffect(() => { load() }, [])
       useEffect(() => {
         if (!cfg) return
-        setDepthText(String(cfg.scanRounds == null ? 2 : cfg.scanRounds))
+        setDepthText(String(cfg.scanDepth == null ? 4 : cfg.scanDepth))
         setMaxText(String(cfg.maxEntries == null ? 5 : cfg.maxEntries))
       }, [cfg])
 
@@ -157,12 +157,12 @@ window.__ModuleLoader__.load({
           })),
           h('span', { style: { ...dim, fontSize: 12.5 } }, cfg.enabled === false ? '已关闭' : '已开启')),
         help && help.id === 'persist' ? h(InlineHelp, { content: help.lines, onClose: () => setHelp(null) }) : null,
-        h('div', { style: { ...dim, fontSize: 12, marginTop: 4 } }, '默认开启：绿灯档案命中后，即使处于官方十轮冷却，也继续每轮送到正文。'),
+        h('div', { style: { ...dim, fontSize: 12, marginTop: 4 } }, '默认开启：绿灯档案命中后，即使处于官方十轮冷却，也继续每轮送到正文。不对其他插件生成的临时条目生效。'),
         h('div', {
           style: { marginTop: 8, padding: '10px 12px', borderRadius: 8, background: 'rgba(127,127,127,.10)', border: '1px solid rgba(127,127,127,.22)' },
         },
-          numField('检索深度', '0=只看本轮输入，1=+最近 1 轮正文，2=+最近 2 轮正文，最多 3 轮', depthText, setDepthText, 'scanRounds', 2),
-          numField('单轮补充最大条目', '范围 0~80。补送走 Tavern 插件通道「本轮上下文段落」（turnSection），单段上限 8000 字，插件注册 8 段自动装箱：命中少时只有前几段有内容，不会多送。命中的条目先剔除官方本轮已发送的，再按 BM25 得分降序（同分按条目 order 升序），取前 N 条补送', maxText, setMaxText, 'maxEntries', 5)),
+          numField('检索深度（消息条数）', '0=关闭；1=仅当轮输入；2=当轮输入+上轮正文', depthText, setDepthText, 'scanDepth', 4),
+          numField('单轮补充最大条目', '范围 0~80。宿主对单个来源限 20 条，插件分四片注册扩容：命中少时只有前几片出条目，不会多送。命中的条目先剔除官方本轮已发送的，再按 BM25 得分降序（同分按条目 order 升序），取设置的最大条目数量补送', maxText, setMaxText, 'maxEntries', 5)),
         msg ? h('div', { style: { color: '#3fb950', fontSize: 11.5, marginTop: 8 } }, msg) : null,
       )
     }
@@ -352,8 +352,8 @@ window.__ModuleLoader__.load({
               h('th', { style: th }, '标题'),
               h('th', { style: th }, '类型/通道 ', dot('type', [
                 '蓝灯（常驻）：正文每轮写入系统提示前缀，不参与关键词匹配。',
-                '绿灯（非常驻）：默认不进入上下文，关键词命中后按需注入，受十轮冷却与每轮 5 条名额限制。',
-                '浅绿灯（临时）：其他插件（如叙事锚定）为本局注册的会话条目，走宿主召回，冷却由该插件自行管理，不占用世界书名额之外的名额。',
+                '绿灯（非常驻）：不进固定前缀。宿主每轮按 BM25 排名取前 5 条注入，送过的进十轮冷却，其余只降级成标题提醒——命中不等于送达。',
+                '浅绿灯（临时）：其他插件（如 Narrative Anchor System）为本局注册的会话条目，走宿主的插件来源通道，冷却与召回由该插件自行管理，本插件不进行补送，也不占卡内条目名额。',
                 '紫灯（MVU 专用）：标题含 [mvu_update] 的条目，只在后台结算阶段读取，不进入正文。',
                 '红灯（禁用）：条目已关闭，不进入任何环节。',
                 '通道后缀：tail / prefix 表示条目被显式指定了注入位置。',

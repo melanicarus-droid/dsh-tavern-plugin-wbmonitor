@@ -1,8 +1,9 @@
 {
   "name": "tavern-plugin-wbmonitor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "世界书监控：对比理论命中与实际注入，并记录工具检索",
+  "description": "世界书中枢：监视 DSH Tavern 的世界书条目命中与注入，并把关键词命中却被名额或冷却挡掉的条目补进上下文",
+  "license": "MIT",
   "exports": { ".": "./index.mjs", "./client": "./client.js" },
   "dsh": {
     "client": { "platform": "web", "inject": ["dsh-tavern-plugin"] }
