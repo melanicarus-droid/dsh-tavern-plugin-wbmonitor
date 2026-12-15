@@ -197,6 +197,25 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { setData(null); setTurn(undefined); load(undefined) }, [gameId])
 
+      const exportLog = async () => {
+        if (!gameId) return
+        try {
+          const res = await callHost('wbmon/log/export', { gameId })
+          if (!res?.ok) { setError(String(res?.message || '导出失败')); return }
+          const blob = new Blob([res.markdown || ''], { type: 'text/markdown;charset=utf-8' })
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = res.filename || '世界书召回日志.md'
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 2000)
+        } catch (e) {
+          setError(String(e?.message || e))
+        }
+      }
+
       // 表格排序：MVU → 蓝灯(常驻) → 绿灯(非常驻) → 临时 → 禁用；同组保持原顺序
       const typeRank = row => (row.isMvu ? 0
         : row.enabled === false ? 4
@@ -243,6 +262,11 @@ window.__ModuleLoader__.load({
             onClick: () => setShowDiag(!showDiag),
             style: { fontSize: 12, padding: '3px 8px', cursor: 'pointer' },
           }, showDiag ? '隐藏诊断' : '诊断'),
+    h('button', {
+      onClick: exportLog,
+      title: '导出本局的召回日志（每轮：输入 + 命中关键词 + 两种注入 + 正文）',
+      style: { fontSize: 12, padding: '3px 8px', cursor: 'pointer' },
+    }, '导出日志'),
         ),
         help && help.id === 'monitor' ? h(InlineHelp, { content: help.lines, onClose: () => setHelp(null) }) : null,
 

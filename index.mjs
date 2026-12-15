@@ -1,7 +1,7 @@
 // 世界书监控插件 · 宿主侧
 // 数据全部来自公开接口：getPlayMaterial / readWorldbookRecall / readModelRequests / getHistory /
 // readWorldbook / listCards / getGameCardId。不读 Tavern 数据目录，不碰人物卡文件。
-import { matchesEntry, primaryKeysOf, secondaryKeysOf, bm25Document } from './matcher.mjs'
+import { matchesEntry, evaluateEntry, primaryKeysOf, secondaryKeysOf, bm25Document } from './matcher.mjs'
 export const name = 'tavern-plugin-wbmonitor'
 export const inject = ['tavern']
 
@@ -298,10 +298,118 @@ async function openingText(ctx, gameId) {
   return text
 }
 
+// 把一轮的日志渲染成 Markdown。楼层号 = DSHT turn - 1（turn 1 是开场白，即 0 楼）
+function buildLogMarkdown({ gameId, cardName, turns, textByTurn }) {
+  const keySet = new Set(Object.keys(turns || {}).map(Number).filter(v => v >= 1))
+  // 开场白（turn 1）不经过 turnSection，永远没有日志条目，所以从历史正文里补出来
+  if (textByTurn && textByTurn.get && textByTurn.get(1)) keySet.add(1)
+  const keys = [...keySet].sort((a, b) => a - b)
+  const out = []
+  out.push('# 世界书召回日志')
+  out.push('')
+  out.push('- 卡：' + (cardName || '（未知）'))
+  out.push('- 对局：' + (gameId || ''))
+  out.push('- 导出时间：' + new Date().toISOString())
+  out.push('')
+  const fmt = v => Number(v || 0).toLocaleString('en-US')
+  for (const k of keys) {
+    const e = turns[String(k)] || {}
+    const body = String(e.text || (textByTurn && textByTurn.get ? textByTurn.get(k) : '') || '')
+    if (k === 1) {
+      out.push('## 0 楼（开场白）')
+      out.push('')
+      out.push(body || '（无正文）')
+      out.push('')
+      continue
+    }
+    out.push('## ' + (k - 1) + ' 楼')
+    out.push('')
+    out.push('### 输入')
+    out.push('')
+    out.push(String(e.input || '（无记录）'))
+    out.push('')
+    out.push('### 召回日志')
+    out.push('')
+    const kws = Array.isArray(e.keywords) ? e.keywords : []
+    out.push('**命中关键词**（' + kws.length + ' 个）')
+    out.push('')
+    if (!kws.length) out.push('- （无）')
+    for (const kw of kws) out.push('- `' + kw.key + '` → ' + (kw.entries || []).join('、'))
+    out.push('')
+    out.push('**实际注入段**')
+    out.push('')
+    const dsht = e.dsht || null
+    if (dsht) {
+      out.push('DSHT：' + Number(dsht.count || 0) + ' 条 / ' + fmt(dsht.tokens) + ' token')
+      out.push('')
+      const items = Array.isArray(dsht.items) ? dsht.items : []
+      items.forEach((it, i) => {
+        out.push((i + 1) + '. ' + (it.title || '') + ' · ' + fmt(it.tok) + ' token · 得分 ' + (it.score === null || it.score === undefined ? '—' : it.score))
+      })
+      if (!items.length) out.push('（无）')
+    } else {
+      out.push('DSHT：（该轮没有记录到注入清单）')
+    }
+    out.push('')
+    const plugin = e.plugin || { count: 0, tokens: 0, items: [] }
+    out.push('插件：' + Number(plugin.count || 0) + ' 条 / ' + fmt(plugin.tokens) + ' token')
+    out.push('')
+    const pitems = Array.isArray(plugin.items) ? plugin.items : []
+    pitems.forEach((it, i) => {
+      out.push((i + 1) + '. ' + (it.title || '') + ' · ' + fmt(it.tok) + ' token · 得分 ' + (it.score === null || it.score === undefined ? '—' : it.score))
+    })
+    if (!pitems.length) out.push('（无）')
+    out.push('')
+    const dset = new Set(((dsht && dsht.items) || []).map(x => String(x.title || '')).filter(Boolean))
+    const dup = pitems.filter(it => dset.has(String(it.title || '')))
+    out.push('**重复注入**：' + (dup.length ? dup.map(x => x.title).join('、') : '无'))
+    out.push('')
+    out.push('### 正文')
+    out.push('')
+    out.push(body || '（无正文）')
+    out.push('')
+  }
+  return out.join(String.fromCharCode(10))
+}
+
 export function apply(ctx) {
   // ── 补充命中（原 wbpersist，已并入本插件） ──────────────────────────
   // 缓存键统一入口：turn 缺失时不能一边当 0 一边当空串，否则同一轮算出的结果会因为键不一致被丢弃
   const keyOf = (gameId, turn) => String(gameId || '') + '|' + String(Number(turn) || 0)
+
+  // ── 召回日志：每轮一条，存 plugin-data 的 wbLog[gameId].turns[turn] ──
+  // 结构：{ turn, input, keywords:[{key,entries}], dsht:{count,tokens,items}, plugin:{...}, dupes:[] , text }
+  // 覆盖规则：写 turn N 时删掉 ≥ N 的旧记录（回退/重生成不留残档）
+  const LOG_LIMIT = 8 * 1024 * 1024
+  const turnLogOf = (data, gameId) => {
+    const wbLog = data && typeof data.wbLog === 'object' && data.wbLog ? data.wbLog : {}
+    const chat = wbLog[gameId] && typeof wbLog[gameId] === 'object' ? wbLog[gameId] : {}
+    if (!chat.turns || typeof chat.turns !== 'object') chat.turns = {}
+    wbLog[gameId] = chat
+    return { wbLog, chat, turns: chat.turns }
+  }
+  const commitTurnLog = async (gameId, turn, patch, opts = {}) => {
+    const dropAbove = opts.dropAbove !== false
+    if (!gameId || !Number.isFinite(turn) || turn < 1) return
+    try {
+      const data = (await ctx.tavern.readPluginData().catch(() => null)) || {}
+      const { wbLog, chat, turns } = turnLogOf(data, gameId)
+      if (dropAbove) {
+        for (const k of Object.keys(turns)) if (Number(k) >= turn) delete turns[k]
+      }
+      const prev = turns[String(turn)] && typeof turns[String(turn)] === 'object' ? turns[String(turn)] : {}
+      turns[String(turn)] = { ...prev, ...patch, turn }
+      // 容量上限：超了从最旧楼层开始删，直到放得下
+      let size = JSON.stringify(wbLog).length
+      while (size > LOG_LIMIT) {
+        const keys = Object.keys(turns).map(Number).sort((a, b) => a - b)
+        if (keys.length <= 1) break
+        delete turns[String(keys[0])]
+        size = JSON.stringify(wbLog).length
+      }
+      await ctx.tavern.savePluginData({ data: { ...data, wbLog } }).catch(() => null)
+    } catch { /* 日志写失败不影响补送 */ }
+  }
   const PERSIST_DEFAULTS = { enabled: true, scanDepth: 2, budget: 35000 }
   const BUDGET_MAX = 60000
   const readPersist = async () => {
@@ -458,8 +566,9 @@ export function apply(ctx) {
           const content = String(entry?.content ?? '')
           if (!content.trim()) continue
           if (servedHit(title)) continue
-          if (!matchesEntry(entry, scanFor(entry))) continue
-          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content), raw: entry })
+          const ev1 = evaluateEntry(entry, scanFor(entry))
+          if (!ev1.matched) continue
+          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content), raw: entry, matchedKeys: ev1.primary || [] })
         }
 
         // 卡内世界书里、本局池没有的条目（开局快照未同步）官方永远不会召回，这里按同一套规则补上
@@ -476,8 +585,9 @@ export function apply(ctx) {
               const content = String(entry?.content ?? '')
               if (!content.trim()) continue
               if (servedHit(title)) continue
-              if (!matchesEntry(entry, scanFor(entry))) continue
-              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content), raw: entry })
+              const ev2 = evaluateEntry(entry, scanFor(entry))
+              if (!ev2.matched) continue
+              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content), raw: entry, matchedKeys: ev2.primary || [] })
             }
           }
         } catch { /* 读不到卡世界书时按原逻辑走 */ }
@@ -544,7 +654,19 @@ export function apply(ctx) {
           })()
 
           if (!eligible.length) return { items: [], hostPickSet }
-          if (eligible.length === 1) return { items: eligible, hostPickSet }
+          // 关键词 → 命中条目：把每条命中的触发词反向聚合
+          const logKeywords = (() => {
+            const map = new Map()
+            for (const e of eligible) for (const k of (e.matchedKeys || [])) {
+              let arr = map.get(k); if (!arr) { arr = []; map.set(k, arr) }
+              if (!arr.includes(e.title)) arr.push(e.title)
+            }
+            return [...map.entries()].map(([key, entries]) => ({ key, entries }))
+          })()
+          if (eligible.length === 1) {
+            const e0 = eligible[0]
+            return { items: eligible, hostPickSet, logBase: { input: inputText, keywords: logKeywords, ranked: [{ title: e0.title, score: 0, tok: estimateTokens(e0.content) }] } }
+          }
 
           const corpus = buildBm25Index(eligible.map(e => e.bm25))
           // 命中按各条自己的深度，得分统一用设置的默认深度：分数是排序用的，
@@ -555,6 +677,11 @@ export function apply(ctx) {
             .map((e, i) => ({ e, score: scores[i] || 0 }))
             // 同分按条目 order 升序：卡若用 order 表达优先级（如「序幕·时间锁」order=2），补送要尊重它
             .sort((a, b) => (b.score - a.score) || ((a.e.order || 100) - (b.e.order || 100)))
+          const logBase = {
+            input: inputText,
+            keywords: logKeywords,
+            ranked: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10, tok: estimateTokens(x.e.content) })),
+          }
           // 记下本轮补送清单与自算得分，供面板显示（宿主日志里没有这些条目的分数）
           await ctx.tavern.savePluginData({
             data: {
@@ -574,7 +701,7 @@ export function apply(ctx) {
               },
             },
           }).catch(() => null)
-          return { items: ranked.map(x => x.e), hostPickSet }
+          return { items: ranked.map(x => x.e), hostPickSet, logBase }
     }
 
     // 四个来源共享一次计算：命中少时只有第一片返回条目，其余返回空、不会产生多余 section
@@ -705,6 +832,50 @@ export function apply(ctx) {
         await ctx.tavern.savePluginData({
           data: { ...(await readPersist()), lastPacked: { sent: packed.sent, dropped: packed.dropped, usedTok: packed.usedTok, budget: packed.budget, capacity: packed.capacity } },
         }).catch(() => null)
+        // 写本轮召回日志：输入 + 关键词命中 + 插件实际注入清单（DSHT 那份稍后补）
+        try {
+          const logBase = result?.logBase
+          const curTurn = Number(context?.turn) || 0
+          if (logBase && curTurn >= 1) {
+            const sentSet = new Set(packed.sent)
+            const pluginItems = (logBase.ranked || []).filter(it => sentSet.has(it.title))
+            await commitTurnLog(context.gameId, curTurn, {
+              input: String(logBase.input || ''),
+              keywords: logBase.keywords || [],
+              plugin: { count: pluginItems.length, tokens: pluginItems.reduce((a, it) => a + (Number(it.tok) || 0), 0), items: pluginItems },
+              at: Date.now(),
+            })
+            // 补上一轮的 DSHT 注入清单（本轮召回日志要到请求发出时才落盘，只能事后补）
+            if (curTurn >= 2) {
+              const recall = await ctx.tavern.readWorldbookRecall({ gameId: context.gameId, turn: curTurn - 1 }).catch(() => null)
+              const outs = Array.isArray(recall?.log?.outputs) ? recall.log.outputs : []
+              const data2 = await ctx.tavern.readPluginData().catch(() => null)
+              const prevLog = data2?.wbLog?.[context.gameId]?.turns?.[String(curTurn - 1)]
+              if (prevLog && !prevLog.dsht) {
+                const items = outs.map(o => ({ title: String(o?.title || o?.ref || ''), tok: estimateTokens(o?.text || ''), score: Number.isFinite(Number(o?.score)) ? Number(o.score) : null }))
+                await commitTurnLog(context.gameId, curTurn - 1, { dsht: { count: items.length, tokens: items.reduce((a, it) => a + (Number(it.tok) || 0), 0), items } }, { dropAbove: false })
+              }
+            }
+            // 压缩检测：历史里已不存在的楼层，日志一并删掉（只保留历史还在的）
+            try {
+              const from = Math.max(1, curTurn - 49)
+              const rows = await ctx.tavern.getHistory({ gameId: context.gameId, from, to: curTurn }).catch(() => null)
+              if (Array.isArray(rows) && rows.length) {
+                const alive = rows.map(r => Number(r.turn)).filter(Number.isFinite)
+                const minAlive = alive.length ? Math.min(...alive) : NaN
+                if (Number.isFinite(minAlive) && minAlive > 1) {
+                  const data3 = await ctx.tavern.readPluginData().catch(() => null)
+                  const turns3 = data3?.wbLog?.[context.gameId]?.turns
+                  if (turns3) {
+                    let pruned = false
+                    for (const k of Object.keys(turns3)) if (Number(k) < minAlive) { delete turns3[k]; pruned = true }
+                    if (pruned) await ctx.tavern.savePluginData({ data: { ...data3, wbLog: data3.wbLog } }).catch(() => null)
+                  }
+                }
+              }
+            } catch { /* 压缩检测失败不影响补送 */ }
+          }
+        } catch { /* 日志写失败不影响补送 */ }
         packedCache = { key, value: packed, pending: null }
         return packed
       })()
@@ -722,6 +893,18 @@ export function apply(ctx) {
           const packed = await getShards(context)
           return (packed?.sections || [])[i] || ''
         },
+      })
+    }
+
+    // 一轮正文写完时把正文补进该轮日志（日志本身在请求阶段就已写入）
+    if (typeof ctx.tavern.onTurnSettled === 'function') {
+      ctx.tavern.onTurnSettled(async info => {
+        try {
+          const gameId = String(info?.gameId || '')
+          const turn = Number(info?.turn)
+          if (!gameId || !Number.isFinite(turn) || turn < 1) return
+          await commitTurnLog(gameId, turn, { text: String(info?.text || ''), textAt: Date.now() }, { dropAbove: false })
+        } catch { /* 日志补正文失败不影响游玩 */ }
       })
     }
   }
@@ -1102,5 +1285,29 @@ export function apply(ctx) {
   ctx.tavern.handle('wbmon/turns', async ({ gameId } = {}) => {
     const recall = await ctx.tavern.readWorldbookRecall({ gameId }).catch(() => null)
     return { turns: recall?.availableTurns ?? [], message: recall?.message ?? '' }
+  })
+
+  // 导出召回日志：返回 Markdown 文本，前端用 Blob 下载
+  ctx.tavern.handle('wbmon/log/export', async ({ gameId } = {}) => {
+    if (!gameId) throw new Error('缺少 gameId')
+    const data = await ctx.tavern.readPluginData().catch(() => null)
+    const chat = data && data.wbLog && data.wbLog[gameId] ? data.wbLog[gameId] : null
+    const turns = chat && chat.turns ? chat.turns : {}
+    const keys = Object.keys(turns).map(Number).filter(v => v >= 1)
+    if (!keys.length) return { ok: false, message: '还没有日志（先跑一轮）' }
+    const card = await ctx.tavern.getCard({ gameId }).catch(() => null)
+    const cardName = String(card?.name || '')
+    // 正文补齐：日志里没存到的（比如开场白）从历史里取；getHistory 每次最多 50 轮，分批取
+    const textByTurn = new Map()
+    const maxTurn = Math.max(...keys)
+    for (let at = 1; at <= maxTurn; at += 50) {
+      const end = Math.min(maxTurn, at + 49)
+      const rows = await ctx.tavern.getHistory({ gameId, from: at, to: end }).catch(() => null)
+      if (Array.isArray(rows)) for (const r of rows) textByTurn.set(Number(r.turn), String(r.text || ''))
+    }
+    const markdown = buildLogMarkdown({ gameId, cardName, turns, textByTurn })
+    const safeCard = cardName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || 'card'
+    const filename = safeCard + '-世界书召回日志-' + gameId + '.md'
+    return { ok: true, markdown, filename }
   })
 }
