@@ -1,11 +1,19 @@
 {
   "name": "tavern-plugin-wbmonitor",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
-  "description": "世界书中枢：监视 DSH Tavern 的世界书条目命中与注入，并把关键词命中却被名额或冷却挡掉的条目补进上下文",
+  "description": "世界书中枢：监视 DSH Tavern 的世界书条目命中与注入，并补送开场白命中及超出 DSHT 上限被淘汰的绿灯条目",
   "license": "MIT",
-  "exports": { ".": "./index.mjs", "./client": "./client.js" },
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js"
+  },
   "dsh": {
-    "client": { "platform": "web", "inject": ["dsh-tavern-plugin"] }
+    "client": {
+      "platform": "web",
+      "inject": [
+        "dsh-tavern-plugin"
+      ]
+    }
   }
 }

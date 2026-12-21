@@ -126,9 +126,24 @@ function collectTools(requests) {
 const isMvuTitle = title =>
   /^\s*(?:\d+[a-z]?[_\s.-]*)?\[mvu_update\]/i.test(String(title || '')) || /^\s*\[initvar\]/i.test(String(title || ''))
 
-// 其他插件注册进池的条目（NA 的会话临时世界书以「设定·」开头），其冷却由该插件自管，
-// 本插件既不补、也不把它标记成「插件送达」。
+// 其他插件注册进池的条目（NA 的会话临时世界书以「设定·」开头），召回由该插件自管，
+// 本插件既不补、也不把它标记成插件补送。
 const isForeignTitle = title => /^\s*设定·/.test(String(title || ''))
+
+// 近似 DSHT classifyWorldbookEntry 的「非常驻条目是否动态求值」判定：
+// 含 EJS、残留模板宏、@@/预处理标记、脚本、MVU/初始化标签的绿灯无法写入历史缓存。
+function isDynamicGreenEntry(entry) {
+  if (!entry || entry.constant === true) return false
+  if (entry.gateControlled === true) return true
+  const raw = String(entry?.content ?? '')
+  const label = String(entry?.comment ?? entry?.title ?? entry?.name ?? '')
+  if (/<%|%>/.test(raw)) return true
+  if (/\{\{|\}\}/.test(raw)) return true
+  if (/^@@/m.test(raw) || /\[(?:GENERATE:|RENDER:|InitialVariables|Preprocessing)[^\]]*\]|@INJECT/i.test(raw + '\n' + label)) return true
+  if (/\[(?:initvar|initialvariables|mvu[_ -](?!plot\]))/i.test(label)) return true
+  if (/<script\b|```\s*(?:javascript|js|typescript|ts|ejs)\b/i.test(raw)) return true
+  return false
+}
 
 // —— BM25 复刻（与宿主 lib/domain/bm25.js 同算法：中文单字+双字滑窗，K1=1.5，B=0.75）——
 const BM25_K1 = 1.5, BM25_B = 0.75, BM25_TF_SCALE = 4096
@@ -280,22 +295,68 @@ function historyText(rows) {
 // 开场白正文（正文 0 楼）。补送判定必须把它算进去：玩家第一轮只说一句话时，
 // 开场白里出现的人物、地名也要能触发补送。优先取第 1 轮请求里实际使用的 assistant 首条
 // （能正确反映玩家选了哪个备选开场白），取不到时退回卡上的 first_mes。
-const openingCache = new Map()
+// 开场白正文（正文 0 楼）。优先从历史 turn 1 取本局实际使用的开场白；
+// 不再回退原始 first_mes（它可能夹着 initvar JSON，会误命中大量条目）。
 async function openingText(ctx, gameId) {
-  if (openingCache.has(gameId)) return openingCache.get(gameId)
-  let text = ''
-  const reqs = await ctx.tavern.readModelRequests({ gameId, turn: 1 }).catch(() => null)
-  const list = Array.isArray(reqs?.requests) ? reqs.requests : []
-  const foreground = list.find(item => /foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || ''))) || list[0]
-  const messages = Array.isArray(foreground?.request?.messages) ? foreground.request.messages : []
-  const first = messages[1]
-  if (first && String(first.role || '') === 'assistant') text = textOf(first)
-  if (!text) {
-    const card = await ctx.tavern.getCard({ gameId }).catch(() => null)
-    text = String(card?.first_mes ?? card?.data?.first_mes ?? '')
+  try {
+    const rows = await ctx.tavern.getHistory({ gameId, from: 1, to: 1 })
+    if (Array.isArray(rows) && rows.length) {
+      const text = historyText([rows[0]])
+      if (text.trim()) return text
+    }
+  } catch {}
+  // 兼容旧局：turn 1 的请求日志里，messages[1] 是实际使用的 assistant 开场白。
+  try {
+    const reqs = await ctx.tavern.readModelRequests({ gameId, turn: 1 })
+    const list = Array.isArray(reqs?.requests) ? reqs.requests : []
+    const foreground = list.find(item => /foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || ''))) || list[0]
+    const messages = Array.isArray(foreground?.request?.messages) ? foreground.request.messages : []
+    const first = messages[1]
+    if (first && String(first.role || '') === 'assistant') {
+      const text = textOf(first)
+      if (text.trim()) return text
+    }
+  } catch {}
+  return ''
+}
+
+function worldbookBlockTitles(text) {
+  const s = String(text || '').replace(/<\/?lorebook_activated>/g, '\n')
+  const out = []
+  const re = /^【世界书 · ([^\n】]{1,120})】/gm
+  let m
+  while ((m = re.exec(s))) out.push(m[1].trim())
+  return out
+}
+
+async function previousForegroundRequest(ctx, gameId, currentTurn) {
+  const start = Number.isFinite(Number(currentTurn)) ? Math.trunc(Number(currentTurn)) - 1 : 0
+  if (start < 1) return null
+  for (let t = start; t >= Math.max(1, start - 11); t--) {
+    const res = await ctx.tavern.readModelRequests({ gameId, turn: t }).catch(() => null)
+    const list = Array.isArray(res?.requests) ? res.requests : []
+    const fg = list.find(item => /foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || '')) && Array.isArray(item?.request?.messages))
+    if (fg) return { turn: t, request: fg.request }
   }
-  openingCache.set(gameId, text)
-  return text
+  return null
+}
+
+// 当前仍残留在上下文里的世界书条目（历史 turn-worldbook-entries + 上一轮当前快照）。
+// 标题按 keyTitle 归一化。
+async function lingeringWorldbookTitles(ctx, gameId, currentTurn) {
+  const prev = await previousForegroundRequest(ctx, gameId, currentTurn)
+  const titles = new Set()
+  if (!prev) return titles
+  for (const message of (prev.request.messages || [])) {
+    const form = String(message?.source?.form || '')
+    const text = textOf(message)
+    // 实际 model-requests 日志常把 source 字段剥掉；此时按正文里是否出现 <lorebook_activated> 辨认历史快照。
+    const isWorldbookBlock = form === 'turn-worldbook-entries' || form === 'worldbook-snapshot'
+      || (!form && String(message?.role || '') === 'user' && text.includes('<lorebook_activated>'))
+    if (!isWorldbookBlock) continue
+    for (const title of worldbookBlockTitles(text)) titles.add(keyTitle(title))
+  }
+  return titles
 }
 
 // 把一轮的日志渲染成 Markdown。楼层号 = DSHT turn - 1（turn 1 是开场白，即 0 楼）
@@ -373,7 +434,7 @@ function buildLogMarkdown({ gameId, cardName, turns, textByTurn }) {
 }
 
 export function apply(ctx) {
-  // ── 补充命中（原 wbpersist，已并入本插件） ──────────────────────────
+  // ── 绿灯补送（原 wbpersist，已并入本插件） ──────────────────────────
   // 缓存键统一入口：turn 缺失时不能一边当 0 一边当空串，否则同一轮算出的结果会因为键不一致被丢弃
   const keyOf = (gameId, turn) => String(gameId || '') + '|' + String(Number(turn) || 0)
 
@@ -438,270 +499,271 @@ export function apply(ctx) {
 
   if (typeof ctx.tavern.worldbookSource === 'function') {
     const computePersist = async ({ gameId, turn, input } = {}) => {
-        if (!gameId) return { items: [], hostPickSet: null }
-        const cfg = await readPersist()
-        if (!cfg.enabled) return { items: [], hostPickSet: null }
+      if (!gameId) return { items: [], hostPickSet: null }
+      const cfg = await readPersist()
+      if (!cfg.enabled) return { items: [], hostPickSet: null }
 
-        const material = await ctx.tavern.getPlayMaterial({ gameId }).catch(() => null)
-        const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
-        if (!pool.length) return { items: [], hostPickSet: null }
+      const material = await ctx.tavern.getPlayMaterial({ gameId }).catch(() => null)
+      const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
+      if (!pool.length) return { items: [], hostPickSet: null }
 
-        const inputText = cleanPlayerInput(String(input || ''))
-        const round = Number.isFinite(turn) ? Number(turn) : 0
-        // 深度按消息条数，开场白与每轮正文一视同仁地参与窗口滚动：
-        // 0 楼是开场白，之后每轮占「玩家输入 + 助手正文」两条，本轮输入永远在窗口末尾。
-        // getHistory 只拿得到助手正文，所以玩家那条用空串占位——它占额度、不贡献关键词。
-        //
-        // 命中判定与宿主一致：每条用自己的 scanDepth（缺省落到这里的设置值，作用等同世界书的
-        // 默认深度）。所以窗口按「全卡最大深度」一次拼好，再按每条需要的深度切片。
-        // 深度映射：material.worldbookEntries 是精简投影，不含 scanDepth；
-        // 每条自己的深度只在卡世界书里，用 readWorldbook 读一次建表。
-        const cardName = String((await ctx.tavern.getCard({ gameId }).catch(() => null))?.name || '')
-        const cardBook = await loadCardBook(ctx, gameId, cardName).catch(() => ({ entries: [], source: '' }))
-        const depthByTitle = new Map()
-        for (const item of (cardBook.entries || [])) {
-          const raw = Number(item?.scanDepth ?? item?.extensions?.scan_depth)
-          if (!Number.isFinite(raw)) continue
-          const kt = keyTitle(String(item?.title ?? item?.comment ?? ''))
-          if (kt) depthByTitle.set(kt, Math.max(0, Math.min(20, Math.trunc(raw))))
+      const inputText = cleanPlayerInput(String(input || ''))
+      const round = Number.isFinite(turn) ? Number(turn) : 0
+      const cardName = String((await ctx.tavern.getCard({ gameId }).catch(() => null))?.name || '')
+      const cardBook = await loadCardBook(ctx, gameId, cardName).catch(() => ({ entries: [], source: '' }))
+      const depthByTitle = new Map()
+      const orderByTitle = new Map()
+      for (const item of (cardBook.entries || [])) {
+        const title = String(item?.title ?? item?.comment ?? item?.name ?? '')
+        const kt = keyTitle(title)
+        if (!kt) continue
+        const rawDepthValue = item?.scanDepth ?? item?.extensions?.scan_depth
+        if (rawDepthValue !== null && rawDepthValue !== undefined && rawDepthValue !== '') {
+          const rawDepth = Number(rawDepthValue)
+          if (Number.isFinite(rawDepth)) depthByTitle.set(kt, Math.max(0, Math.min(20, Math.trunc(rawDepth))))
         }
-        const defaultDepth = Math.max(0, Math.min(20, Number(cfg.scanDepth) || 0))
-        // 与宿主一致：条目自己有 scanDepth 就用它，没有才落到世界书默认（这里的设置值）
-        const depthOf = entry => {
-          const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
-          if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
-          const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
-          if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
-          return defaultDepth
+        const rawOrderValue = item?.insertion_order ?? item?.order
+        if (rawOrderValue !== null && rawOrderValue !== undefined && rawOrderValue !== '') {
+          const rawOrder = Number(rawOrderValue)
+          if (Number.isFinite(rawOrder)) orderByTitle.set(kt, rawOrder)
         }
-        const maxDepth = pool.reduce((acc, entry) => Math.max(acc, depthOf(entry)), defaultDepth)
-        const scanCache = new Map()
-        const scanFor = entry => {
-          if (maxDepth <= 0) return ''
+      }
+      const defaultDepth = Math.max(0, Math.min(20, Number(cfg.scanDepth) || 0))
+      const HOST_DEFAULT_DEPTH = 2
+      const depthOf = entry => {
+        const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
+        if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
+        const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
+        if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
+        return defaultDepth
+      }
+      const hostDepthOf = entry => {
+        const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
+        if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
+        const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
+        if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
+        return HOST_DEFAULT_DEPTH
+      }
+      const orderOf = entry => {
+        const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
+        if (kt && orderByTitle.has(kt)) return orderByTitle.get(kt)
+        const raw = Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order)
+        return Number.isFinite(raw) ? raw : 100
+      }
+      const titleOf = entry => String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
+      const greenEntries = pool.filter(entry => {
+        if (entry?.constant === true || entry?.enabled === false) return false
+        if (String(entry?.ref || '').startsWith('plugin:')) return false
+        // 注意：宿主规范化后的 entry.channel 只有 prefix/tail（旧 auto/空值会回退成 prefix），
+        // 但非常驻条目的 channel 不参与注入位置选择，classify 固定按 auto 处理；不能据此过滤绿灯。
+        const title = titleOf(entry)
+        if (!title || isMvuTitle(title) || isForeignTitle(title)) return false
+        return Boolean(String(entry?.content ?? '').trim())
+      })
+
+      const opening = await openingText(ctx, gameId)
+      const lingering = await lingeringWorldbookTitles(ctx, gameId, round)
+      for (const title of (material?.activatedWorldbookTitles || [])) {
+        const kt = keyTitle(String(title || ''))
+        if (kt) lingering.add(kt)
+      }
+      // 兜底：上一轮请求日志缺失或轮次有空档时，用召回日志的 outputs 再补一层。
+      for (const probe of [round, round - 1]) {
+        if (!Number.isFinite(probe) || probe < 1) continue
+        const recall = await ctx.tavern.readWorldbookRecall({ gameId, turn: probe }).catch(() => null)
+        for (const output of (recall?.log?.outputs || [])) {
+          const kt = keyTitle(String(output?.title || ''))
+          if (kt) lingering.add(kt)
+        }
+      }
+
+      // 与 DESIGN §4.2/§4.4 一致：历史玩家输入用空占位，扫描前先过滤空串再按深度切片。
+      // 开场白只进插件自己的 scanWindow；DSHT 的 hostWindow 不含 greeting。
+      const maxDepth = pool.reduce((acc, entry) => Math.max(acc, hostDepthOf(entry), depthOf(entry)), HOST_DEFAULT_DEPTH)
+      let scanWindow = []
+      let hostWindow = []
+      if (maxDepth > 0) {
+        const window = []
+        const historyParts = []
+        const hostHistory = []
+        if (opening) window.push(opening)
+        if (maxDepth > 1 && round > 1) {
+          const to = round - 1
+          // 每轮给 scanWindow 贡献 1 段非空 assistant 正文（玩家输入是空占位）。
+          // 要填满 maxDepth 条消息，需要向前取 maxDepth - 1 轮。
+          const needTurns = Math.max(0, Math.ceil(maxDepth - 1))
+          const from = Math.max(1, round - needTurns)
+          if (needTurns > 0 && to >= from) {
+            const rows = await ctx.tavern.getHistory({ gameId, from, to }).catch(() => null)
+            const openingHead = opening ? opening.trim().slice(0, 120) : ''
+            for (const row of (Array.isArray(rows) ? rows : [])) {
+              const body = historyText([row])
+              const flat = body.trim()
+              if (openingHead && flat.startsWith(openingHead)) continue
+              historyParts.push('', body)
+              hostHistory.push('', body)
+            }
+          }
+        }
+        window.push(...historyParts)
+        window.push(inputText)
+        scanWindow = window
+        hostWindow = [...hostHistory, inputText]
+      }
+      const scanNonEmpty = scanWindow.filter(v => v !== '')
+      const hostNonEmpty = hostWindow.filter(v => v !== '')
+      const scanTextCache = new Map()
+      const scanTextOf = d => {
+        if (!d) return ''
+        if (!scanTextCache.has(d)) scanTextCache.set(d, scanNonEmpty.slice(-d).join('\n'))
+        return scanTextCache.get(d)
+      }
+      const hostTextCache = new Map()
+      const hostTextOf = d => {
+        if (!d) return ''
+        if (!hostTextCache.has(d)) hostTextCache.set(d, hostNonEmpty.slice(-d).join('\n'))
+        return hostTextCache.get(d)
+      }
+      // 开场白位于 scanNonEmpty 最前；只有条目深度足以覆盖整段非空窗口时才会扫到它。
+      const openingDistance = opening && scanNonEmpty[0] === opening ? scanNonEmpty.length : Infinity
+      const hostMatched = []
+      for (const entry of greenEntries) {
+        const kt = keyTitle(titleOf(entry))
+        if (lingering.has(kt)) continue
+        const d = hostDepthOf(entry)
+        if (!d) continue
+        const text = hostTextOf(d)
+        if (!text) continue
+        if (!matchesEntry(entry, text)) continue
+        hostMatched.push({ entry, depth: d })
+      }
+
+      // Reproduce DSHT current-turn green selection (BM25 -> max 5 -> 8192 token budget),
+      // treating lingering entries as cooling down and therefore unavailable to the host.
+      let hostPickSet = new Set()
+      let hostOverflow = []
+      if (hostMatched.length) {
+        // DSHT 的 BM25 语料只包含 static-skill 绿灯条目（不是全池）。
+        const docs = greenEntries.map(item => bm25Document(item, titleOf(item), String(item?.content ?? '')))
+        const hostCorpus = buildBm25Index(docs)
+        const indexOf = new Map(greenEntries.map((item, i) => [item, i]))
+        const hostScores = hostMatched.length > 1
+          ? bm25Scores(new Set(tokenizeBigram(hostTextOf(HOST_DEFAULT_DEPTH))), hostCorpus)
+          : null
+        // DSHT priorityOrder 同分按 order 降序。
+        const ranked = hostMatched
+          .map(({ entry }) => ({ entry, score: hostScores ? (hostScores[indexOf.get(entry)] || 0) : 0 }))
+          .sort((a, b) => (b.score - a.score) || (orderOf(b.entry) - orderOf(a.entry)))
+        let used = 0
+        for (const { entry } of ranked) {
+          if (hostPickSet.size >= HOST_PICK) break
+          const title = titleOf(entry)
+          const safeTitle = title.slice(0, 120).replaceAll('】', '］')
+          const body = String(entry?.content ?? '').trim()
+          const cost = estimateTokens('【世界书 · ' + safeTitle + '】' + '\n' + body) + 2
+          if (used + cost > HOST_BUDGET) continue
+          hostPickSet.add(keyTitle(title))
+          used += cost
+        }
+        hostOverflow = ranked
+          .filter(({ entry }) => !hostPickSet.has(keyTitle(titleOf(entry))))
+          .map(({ entry }) => entry)
+      }
+
+      // Opening hits: host skips greeting, so entries matched by opening are supplemented.
+      // They still need to be inside the entry's own scanDepth window.
+      const openingHits = []
+      if (opening && Number.isFinite(openingDistance)) {
+        for (const entry of greenEntries) {
+          const kt = keyTitle(titleOf(entry))
+          if (lingering.has(kt) || hostPickSet.has(kt)) continue
           const d = depthOf(entry)
-          // depth = 0 表示这一条不扫任何文本（连本轮输入都不扫），补送因此不会为它触发
-          if (!d) return ''
-          let text = scanCache.get(d)
-          if (text === undefined) {
-            // 先滤掉玩家输入占位再截取：深度 = 最多扫最近 N 段有内容的文本，
-            // 否则占位会白占名额（深度 3 只扫到 2 段）。
-            text = scanWindow.filter(v => v !== '').slice(-d).join('\n')
-            scanCache.set(d, text)
-          }
-          return text
+          if (!d || d < openingDistance) continue
+          const ev = evaluateEntry(entry, opening)
+          if (!ev.matched) continue
+          openingHits.push({ entry, keys: ev.primary || [], fromOpening: true })
         }
-        let scanWindow = []
-        // 宿主口径的窗口：worldbookScanMessages() 会把 greeting 整条滤掉，所以这份既不含开场白，
-        // 也不含 getHistory 里那一条「回合 1 = 开场白」的历史行（否则等于绕回来又把它算进去）
-        let hostWindow = []
-        if (maxDepth > 0) {
-          const window = []
-          const history = []
-          const hostHistory = []
-          const opening = await openingText(ctx, gameId)
-          if (opening) window.push(opening)
-          if (maxDepth > 1 && round > 1) {
-            const to = round - 1
-            const needTurns = Math.max(0, Math.ceil((maxDepth - 1) / 2))
-            const from = Math.max(1, round - needTurns)
-            if (needTurns > 0 && to >= from) {
-              const rows = await ctx.tavern.getHistory({ gameId, from, to }).catch(() => null)
-              // 开场白用前缀比对：历史里那条正文常带 mvu-status、变量回灌等附加内容，
-              // 和卡片 first_mes 不会逐字相等，只比全文会漏判，等于又把 greeting 算进宿主窗口
-              const openingHead = opening ? opening.trim().slice(0, 120) : ''
-              for (const row of (Array.isArray(rows) ? rows : [])) {
-                const body = historyText([row])
-                const flat = body.trim()
-                history.push('')
-                history.push(body)
-                if (openingHead && flat.startsWith(openingHead)) continue   // 开场白不算宿主的历史正文
-                hostHistory.push('')
-                hostHistory.push(body)
-              }
-            }
-          }
-          window.push(...history)
-          window.push(inputText)
-          scanWindow = window
-          hostWindow = [...hostHistory, inputText]
+      }
+
+      // Union opening hits + host overflow (matched in normal window but dropped by count/budget).
+      const byTitle = new Map()
+      for (const { entry, keys, fromOpening } of openingHits) {
+        const kt = keyTitle(titleOf(entry))
+        if (byTitle.has(kt)) continue
+        byTitle.set(kt, {
+          title: titleOf(entry), content: String(entry?.content ?? ''), order: orderOf(entry),
+          bm25: bm25Document(entry, titleOf(entry), String(entry?.content ?? '')),
+          raw: entry, matchedKeys: [...(keys || [])], fromOpening: Boolean(fromOpening), overflow: false,
+        })
+      }
+      for (const entry of hostOverflow) {
+        const kt = keyTitle(titleOf(entry))
+        if (!kt || lingering.has(kt) || hostPickSet.has(kt)) continue
+        const entryDepth = hostDepthOf(entry)
+        const ev = evaluateEntry(entry, hostTextOf(entryDepth))
+        if (!ev.matched) continue
+        const existing = byTitle.get(kt)
+        if (existing) {
+          for (const key of (ev.primary || [])) if (!existing.matchedKeys.includes(key)) existing.matchedKeys.push(key)
+          existing.overflow = true
+          continue
         }
+        byTitle.set(kt, {
+          title: titleOf(entry), content: String(entry?.content ?? ''), order: orderOf(entry),
+          bm25: bm25Document(entry, titleOf(entry), String(entry?.content ?? '')),
+          raw: entry, matchedKeys: [...(ev.primary || [])], fromOpening: false, overflow: true,
+        })
+      }
+      const eligible = [...byTitle.values()]
+      if (!eligible.length) return { items: [], hostPickSet }
 
-        // 去重：主用投影阶段产物 activatedWorldbookTitles（早于本次回调可用）；
-        // 召回日志由 model-stream 在请求发出时才落盘，本轮读必为 null，只作兜底。
-        const served = new Set()
-        for (const t of (material?.activatedWorldbookTitles || [])) {
-          const k = norm(t)
-          if (k) served.add(k)
+      const logKeywords = (() => {
+        const map = new Map()
+        for (const e of eligible) for (const k of (e.matchedKeys || [])) {
+          let arr = map.get(k); if (!arr) { arr = []; map.set(k, arr) }
+          if (!arr.includes(e.title)) arr.push(e.title)
         }
-        for (const probe of [round, round - 1]) {
-          if (!Number.isFinite(probe) || probe < 1) continue
-          const recall = await ctx.tavern.readWorldbookRecall({ gameId, turn: probe }).catch(() => null)
-          for (const o of (recall?.log?.outputs || [])) {
-            const k = norm(o?.title)
-            if (k) served.add(k)
-          }
-        }
-        const servedHit = title => {
-          const t = norm(title)
-          if (!t) return false
-          for (const s of served) {
-            if (s === t || s.includes(t) || t.includes(s)) return true
-          }
-          return false
-        }
+        return [...map.entries()].map(([key, entries]) => ({ key, entries }))
+      })()
 
-
-        // 先筛出「命中 且 官方本轮没送」的条目，再按 BM25 得分降序取前 N
-        const eligible = []
-        for (const entry of pool) {
-          if (entry?.constant === true) continue
-          if (entry?.enabled === false) continue
-          // 插件自己注册进池的条目（如 NA 的会话临时世界书）由各插件自己管冷却，这里不补
-          if (String(entry?.ref || '').startsWith('plugin:')) continue
-          const channel = String(entry?.channel || '')
-          if (channel && channel !== 'auto') continue
-          const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
-          if (!title || isMvuTitle(title)) continue
-          if (isForeignTitle(title)) continue
-          const content = String(entry?.content ?? '')
-          if (!content.trim()) continue
-          if (servedHit(title)) continue
-          const ev1 = evaluateEntry(entry, scanFor(entry))
-          if (!ev1.matched) continue
-          eligible.push({ title, content, order: Number(entry?.order ?? entry?.insertionOrder ?? entry?.insertion_order ?? 100), bm25: bm25Document(entry, title, content), raw: entry, matchedKeys: ev1.primary || [] })
-        }
-
-        // 卡内世界书里、本局池没有的条目（开局快照未同步）官方永远不会召回，这里按同一套规则补上
-        try {
-          {
-            const list = cardBook.entries || []
-            const inPool = new Set(pool.map(e => keyTitle(String(e?.title ?? e?.comment ?? e?.name ?? ''))))
-            for (const entry of list) {
-              const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
-              const kt = keyTitle(title)
-              if (!kt || inPool.has(kt)) continue
-              if (entry?.constant === true || entry?.enabled === false) continue
-              if (isMvuTitle(title) || isForeignTitle(title)) continue
-              const content = String(entry?.content ?? '')
-              if (!content.trim()) continue
-              if (servedHit(title)) continue
-              const ev2 = evaluateEntry(entry, scanFor(entry))
-              if (!ev2.matched) continue
-              eligible.push({ title, content, order: Number(entry?.insertion_order ?? entry?.order ?? 100), bm25: bm25Document(entry, title, content), raw: entry, matchedKeys: ev2.primary || [] })
-            }
-          }
-        } catch { /* 读不到卡世界书时按原逻辑走 */ }
-
-          // 宿主本轮会送哪几条：在回调里拿不到（activatedWorldbookTitles 与召回日志都还没落盘），
-          // 只能按宿主真实口径复算一遍。四个关键点都必须和 worldbook-auto-injection.js 对齐：
-          //   ① 命中用「不含开场白的窗口 + 各条自己的深度」重算——插件自己的命中集含开场白带来的词，
-          //      范围比宿主宽得多，直接拿它当候选会让宿主已送的条目被误判成「没送」
-          //   ② 语料是「全部池条目」，不是命中条目——IDF 依赖语料条数
-          //   ③ 查询文本同样排除开场白
-          //   ④ 取前 5 条、累计 token 不超 8192
-          // 任何一条不对，都会出现「插件以为宿主不送 → 又补一遍」的重复注入。
-          const hostPickSet = (() => {
-            // 复算宿主必须用宿主的深度基准：世界书级 scan_depth，缺省 2。
-            // 不能复用插件的设置值——那是插件自己的补送范围，与宿主无关。
-            const HOST_DEFAULT_DEPTH = 2
-            const hostDepthOf = entry => {
-              const kt = keyTitle(String(entry?.title ?? entry?.comment ?? entry?.name ?? ''))
-              if (kt && depthByTitle.has(kt)) return depthByTitle.get(kt)
-              const raw = Number(entry?.scanDepth ?? entry?.extensions?.scan_depth)
-              if (Number.isFinite(raw) && raw >= 0) return Math.min(20, Math.trunc(raw))
-              return HOST_DEFAULT_DEPTH
-            }
-            const hostTextOf = depth => hostWindow.filter(v => v !== '').slice(-depth).join('\n')
-            const textCache = new Map()
-            const hostHit = []
-            for (const entry of pool) {
-              if (entry?.constant === true) continue
-              if (entry?.enabled === false) continue
-              const title = String(entry?.title ?? entry?.comment ?? '')
-              if (!title || isMvuTitle(title) || isForeignTitle(title)) continue
-              if (!String(entry?.content ?? '').trim()) continue
-              const d = hostDepthOf(entry)
-              if (!d) continue
-              let text = textCache.get(d)
-              if (text === undefined) { text = hostTextOf(d); textCache.set(d, text) }
-              if (!text) continue
-              if (!matchesEntry(entry, text)) continue
-              hostHit.push({ entry, depth: d })
-            }
-            if (!hostHit.length || !pool.length) return new Set()
-            // 语料取全池，候选限定为上面这套宿主口径的命中集
-            const docs = pool.map(item => bm25Document(item, String(item?.title ?? item?.comment ?? ''), String(item?.content ?? '')))
-            const hostCorpus = buildBm25Index(docs)
-            const indexOf = new Map(pool.map((item, i) => [item, i]))
-            // 宿主只在命中超过 1 条时才算分；单条命中 query 为空，分数恒为 0 但仍会送出它
-            const hostScores = hostHit.length > 1
-              ? bm25Scores(new Set(tokenizeBigram(hostTextOf(Math.max(1, ...hostHit.map(h => h.depth))))), hostCorpus)
-              : null
-            const order = hostHit
-              .map(({ entry }) => ({ entry, score: hostScores ? (hostScores[indexOf.get(entry)] || 0) : 0 }))
-              .sort((a, b) => b.score - a.score)
-            const picked = new Set()
-            let used = 0
-            for (const { entry } of order) {
-              if (picked.size >= HOST_PICK) break
-              const title = String(entry?.title ?? entry?.comment ?? '')
-              const cost = estimateTokens(title) + estimateTokens(String(entry?.content ?? '')) + 2
-              if (used + cost > HOST_BUDGET) continue
-              picked.add(keyTitle(title))
-              used += cost
-            }
-            return picked
-          })()
-
-          if (!eligible.length) return { items: [], hostPickSet }
-          // 关键词 → 命中条目：把每条命中的触发词反向聚合
-          const logKeywords = (() => {
-            const map = new Map()
-            for (const e of eligible) for (const k of (e.matchedKeys || [])) {
-              let arr = map.get(k); if (!arr) { arr = []; map.set(k, arr) }
-              if (!arr.includes(e.title)) arr.push(e.title)
-            }
-            return [...map.entries()].map(([key, entries]) => ({ key, entries }))
-          })()
-          if (eligible.length === 1) {
-            const e0 = eligible[0]
-            return { items: eligible, hostPickSet, logBase: { input: inputText, keywords: logKeywords, ranked: [{ title: e0.title, score: 0, tok: estimateTokens(e0.content) }] } }
-          }
-
-          const corpus = buildBm25Index(eligible.map(e => e.bm25))
-          // 命中按各条自己的深度，得分统一用设置的默认深度：分数是排序用的，
-          // 必须同一把尺，否则深度大的条目会因为查询词多而系统性占优。
-          const scoreText = scanWindow.filter(v => v !== '').slice(-defaultDepth).join('\n')
-          const scores = scoreText ? bm25Scores(new Set(tokenizeBigram(scoreText)), corpus) : new Float64Array(eligible.length)
-          const ranked = eligible
-            .map((e, i) => ({ e, score: scores[i] || 0 }))
-            // 同分按条目 order 升序：卡若用 order 表达优先级（如「序幕·时间锁」order=2），补送要尊重它
-            .sort((a, b) => (b.score - a.score) || ((a.e.order || 100) - (b.e.order || 100)))
-          const logBase = {
-            input: inputText,
-            keywords: logKeywords,
-            ranked: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10, tok: estimateTokens(x.e.content) })),
-          }
-          // 记下本轮补送清单与自算得分，供面板显示（宿主日志里没有这些条目的分数）
-          await ctx.tavern.savePluginData({
-            data: {
-              ...cfg,
-              lastSent: {
-                turn: round,
-                at: Date.now(),
-                items: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10 })),
-                // 诊断：宿主复算结果（会被排除出补送的条目）与窗口内容，用于核对去重为何生效/失效
-                hostPick: Array.from(hostPickSet || []),
-                hostWindowLen: hostWindow.filter(v => v !== '').length,
-                hostSample: hostWindow.filter(v => v !== '').map(v => v.slice(0, 60)),
-                openingHead: (await openingText(ctx, gameId)).trim().slice(0, 60),
-                inputText: String(inputText || '').slice(0, 120),
-                depthDefault: defaultDepth,
-                depthMax: maxDepth,
-              },
-            },
-          }).catch(() => null)
-          return { items: ranked.map(x => x.e), hostPickSet, logBase }
+      let ranked
+      if (eligible.length === 1) {
+        ranked = [{ e: eligible[0], score: 0 }]
+      } else {
+        const corpus = buildBm25Index(eligible.map(e => e.bm25))
+        const scoreText = scanWindow.filter(v => v !== '').slice(-Math.max(1, defaultDepth)).join('\n')
+        const scores = scoreText ? bm25Scores(new Set(tokenizeBigram(scoreText)), corpus) : new Float64Array(eligible.length)
+        ranked = eligible
+          .map((e, i) => ({ e, score: scores[i] || 0 }))
+          .sort((a, b) => (b.score - a.score) || ((a.e.order || 100) - (b.e.order || 100)))
+      }
+      const logBase = {
+        input: inputText,
+        keywords: logKeywords,
+        ranked: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10, tok: estimateTokens(x.e.content) })),
+      }
+      await ctx.tavern.savePluginData({
+        data: {
+          ...cfg,
+          lastSent: {
+            turn: round,
+            at: Date.now(),
+            items: ranked.map(x => ({ title: x.e.title, score: Math.round(x.score * 10) / 10 })),
+            hostPick: Array.from(hostPickSet || []),
+            hostWindowLen: hostNonEmpty.length,
+            hostSample: hostNonEmpty.slice(-4).map(v => v.slice(0, 60)),
+            openingHead: opening.trim().slice(0, 60),
+            inputText: String(inputText || '').slice(0, 120),
+            depthDefault: defaultDepth,
+            depthMax: maxDepth,
+            lingering: Array.from(lingering),
+            openingHits: openingHits.map(x => x.entry.title ?? x.entry.comment ?? x.entry.name ?? ''),
+            hostOverflow: hostOverflow.map(e => titleOf(e)),
+            openingDistance: Number.isFinite(openingDistance) ? openingDistance : null,
+          },
+        },
+      }).catch(() => null)
+      return { items: ranked.map(x => x.e), hostPickSet, logBase }
     }
 
     // 四个来源共享一次计算：命中少时只有第一片返回条目，其余返回空、不会产生多余 section
@@ -842,7 +904,15 @@ export function apply(ctx) {
             await commitTurnLog(context.gameId, curTurn, {
               input: String(logBase.input || ''),
               keywords: logBase.keywords || [],
-              plugin: { count: pluginItems.length, tokens: pluginItems.reduce((a, it) => a + (Number(it.tok) || 0), 0), items: pluginItems },
+              plugin: {
+                count: pluginItems.length,
+                tokens: pluginItems.reduce((a, it) => a + (Number(it.tok) || 0), 0),
+                items: pluginItems,
+                usedTok: packed.usedTok,
+                budget: packed.budget,
+                capacity: packed.capacity,
+                dropped: packed.dropped,
+              },
               at: Date.now(),
             })
             // 补上一轮的 DSHT 注入清单（本轮召回日志要到请求发出时才落盘，只能事后补）
@@ -932,32 +1002,43 @@ export function apply(ctx) {
     // 注入段只出现在前台正文请求里；后台候选请求没有这一段
     const isForeground = item => /foreground|reply|story/i.test(String(item?.scope || '') + ' ' + String(item?.task || ''))
     let fgItem = null
-    let injectedBlock = ''
     for (const item of list) {
       const msgs = Array.isArray(item?.request?.messages) ? item.request.messages : []
       if (!msgs.length) continue
-      const block = sliceBetween(msgs.map(textOf).join('\n'), '<lorebook_activated>', '</lorebook_activated>')
-      if (block && (!injectedBlock || (isForeground(item) && !isForeground(fgItem)))) {
-        injectedBlock = block
-        fgItem = item
-      }
-      if (!fgItem && isForeground(item)) fgItem = item
+      if (!fgItem || isForeground(item)) fgItem = item
     }
     const messages = Array.isArray(fgItem?.request?.messages) ? fgItem.request.messages : []
     const systemText = messages.filter(m => m?.role === 'system').map(textOf).join('\n').replace(/\s+/g, '')
 
     let playerInput = ''
     let lastUserText = ''
+    let lastUserIndex = -1
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i]?.role === 'user') {
         lastUserText = textOf(messages[i])
         playerInput = cleanPlayerInput(lastUserText)
+        lastUserIndex = i
         break
       }
     }
-    // 本轮实际发出的正文（去掉所有空白），用来判断某条目正文是否真的进了请求
-    const lastUserFlat = lastUserText.replace(/\s+/g, '')
-    const injectedTitles = titlesIn(injectedBlock)
+    // 当前轮官方世界书快照只取最后一条 user 消息里的 <lorebook_activated>；
+    // 更早的 user 消息里的 <lorebook_activated> 是 DSHT 写入历史后保留的绿灯缓存。
+    const injectedBlock = sliceBetween(lastUserText, '<lorebook_activated>', '</lorebook_activated>')
+    const officialTitles = titlesIn(injectedBlock)
+    const historyCacheTitleSet = new Set()
+    for (let i = 0; i < lastUserIndex; i++) {
+      const message = messages[i]
+      if (!message || String(message.role || '') !== 'user') continue
+      const text = textOf(message)
+      if (!text.includes('<lorebook_activated>')) continue
+      const block = sliceBetween(text, '<lorebook_activated>', '</lorebook_activated>')
+      for (const title of titlesIn(block)) {
+        const k = keyTitle(title)
+        if (k) historyCacheTitleSet.add(k)
+      }
+    }
+    const cacheTitleSet = new Set([...historyCacheTitleSet, ...officialTitles.map(keyTitle).filter(Boolean)])
+    const injectedTitles = [...officialTitles]
 
     let prevBody = ''
     if (typeof turn === 'number' && turn > 1) {
@@ -992,7 +1073,7 @@ export function apply(ctx) {
       if (r) scoreByRef.set(r, sc)
       if (kt) scoreByTitleMap.set(kt, sc)
     }
-    // 补充命中自算的分数：宿主日志里没有这些条目，从插件数据里取回来
+    // 插件补送自算的分数：宿主日志里没有这些条目，从插件数据里取回来
     const persistData = await ctx.tavern.readPluginData().catch(() => null)
     const lastSent = persistData?.lastSent
     if (lastSent && Number(lastSent.turn) === Number(turn)) {
@@ -1004,31 +1085,24 @@ export function apply(ctx) {
     const candTitles = new Set(candidates.map(e => keyTitle(e?.title)).filter(Boolean))
     const outTitles = new Set(outputs.map(o => keyTitle(o?.title)).filter(Boolean))
     const diagTitles = new Map(diagnostics.map(d => [keyTitle(d?.title), d]).filter(([k]) => k))
-
-    // 回看最近 10 轮，找出每个条目最后一次真正被注入的轮次，用于推算冷却
-    const CD_ROUNDS = 10
-    const lastOutputTurn = new Map()
-    const lookback = (recall?.availableTurns || [])
-      .filter(t => Number.isFinite(t) && Number.isFinite(turn) && t < turn)
-      .slice(-(CD_ROUNDS + 1))
-    for (const t of lookback) {
-      const r = await ctx.tavern.readWorldbookRecall({ gameId, turn: t }).catch(() => null)
-      for (const o of (r?.log?.outputs || [])) {
-        const k = keyTitle(o?.title)
-        if (k) lastOutputTurn.set(k, t)
-      }
-    }
+    const dynamicTitleSet = new Set(candidates
+      .filter(e => /^dynamic/i.test(String(e?.reason || '')))
+      .map(e => keyTitle(e?.title)).filter(Boolean))
 
     const pool = Array.isArray(material?.worldbookEntries) ? material.worldbookEntries : []
-    // 插件补送走 turnSection，内容不在 <lorebook_activated> 里，必须单独从请求全文认。
-    // 这几项要早于条目判定，才能让「在上下文内」把插件补送的条目算成已送达。
+    // 插件补送走 turnSection，不在历史 worldbookEntries 里；当前轮清单从 wbLog 该轮记录取。
     const persistForSplit = await ctx.tavern.readPluginData().catch(() => null)
-    const sentTitles = new Set(((persistForSplit?.lastSent?.items) || []).map(it => String(it?.title || '').normalize('NFKC').replace(/\s+/g, '')).filter(Boolean))
+    const wbTurnLog = persistForSplit?.wbLog?.[gameId]?.turns?.[String(turn)] || null
+    const turnPlugin = wbTurnLog?.plugin && typeof wbTurnLog.plugin === 'object' ? wbTurnLog.plugin : null
+    const pluginItemsForTurn = Array.isArray(turnPlugin?.items)
+      ? turnPlugin.items
+      : (lastSent && Number(lastSent.turn) === Number(turn) ? (lastSent.items || []) : [])
+    const sentTitles = new Set(pluginItemsForTurn.map(it => String(it?.title || '').normalize('NFKC').replace(/\s+/g, '')).filter(Boolean))
     const constantTitles = new Set(pool.filter(e => e?.constant === true).map(e => keyTitle(e?.title ?? e?.comment ?? e?.name)).filter(Boolean))
-    const foregroundText = messages.map(textOf).join(String.fromCharCode(10))
     const pluginSections = sentTitles.size
-      ? splitInjectedSections(foregroundText, sentTitles, constantTitles).filter(s => s.source === 'plugin')
+      ? splitInjectedSections(lastUserText, sentTitles, constantTitles).filter(s => s.source === 'plugin')
       : []
+    const pluginTitleSet = new Set(pluginSections.map(s => keyTitle(s.title)).filter(Boolean))
     for (const s of pluginSections) {
       const t = String(s.title || '').trim()
       if (t && !injectedTitles.includes(t)) injectedTitles.push(t)
@@ -1051,38 +1125,45 @@ export function apply(ctx) {
       const title = String(entry?.title ?? entry?.comment ?? entry?.name ?? '')
       const keys = primaryKeysOf(entry).concat(secondaryKeysOf(entry))
       const fromInput = matchesEntry(entry, playerInput) ? keys : []
-      const fromPrev = matchesEntry(entry, prevBody + '\n' + greeting) ? keys : []
-      const fromGreeting = []
+      const fromPrev = matchesEntry(entry, prevBody) ? keys : []
+      const fromGreeting = greeting && matchesEntry(entry, greeting) ? keys : []
       const diag = diagByRef.get(ref) || diagTitles.get(keyTitle(title))
       const inCandidate = candRefs.has(ref) || candTitles.has(keyTitle(title))
       const inOutput = outRefs.has(ref) || outTitles.has(keyTitle(title))
-      const hitTurn = lastOutputTurn.get(keyTitle(title)) ?? (inOutput && Number.isFinite(turn) ? turn : 0)
-      const cdRemaining = hitTurn && Number.isFinite(turn) ? Math.max(0, CD_ROUNDS - (turn - hitTurn)) : 0
       const k = keyTitle(title)
-      const titleInInjected = injectedTitles.some(v => {
+      const titleInInjected = officialTitles.some(v => {
         const t = keyTitle(v)
         return Boolean(t && k) && (t.includes(k) || k.includes(t))
       })
-      const servedByAuto = inOutput || injectedTitleSet.has(k) || titleInInjected
-      // 插件（worldbookSource）送来的条目：召回没派人、也不是常驻，但正文确实出现在本轮请求里
+      const servedByAuto = inOutput || titleInInjected
       const bodySnippet = String(entry?.content || '').replace(/\s+/g, '').slice(0, 24)
-      // 只在注入段里找，避免命中预设【设定集】里同名人物的描述
-      // 只在注入段与插件补送段里找，避免命中预设【设定集】里同名人物的描述
-      const bodyHit = bodySnippet.length >= 8 && (injectedBlock + pluginHay).replace(/\s+/g, '').includes(bodySnippet)
-      const servedByPlugin = bodyHit && !inOutput && entry?.constant !== true && !isForeignTitle(entry?.title)
+      const bodyHitOfficial = bodySnippet.length >= 8 && injectedBlock.replace(/\s+/g, '').includes(bodySnippet)
+      const bodyHitPlugin = bodySnippet.length >= 8 && pluginHay.replace(/\s+/g, '').includes(bodySnippet)
+      const titleInPlugin = pluginTitleSet.has(k) || [...pluginTitleSet].some(t => t && k && (t.includes(k) || k.includes(t)))
+      const servedByPlugin = entry?.constant !== true && (titleInPlugin || bodyHitPlugin)
+      const historyCacheHit = Boolean(k) && (historyCacheTitleSet.has(k) || [...historyCacheTitleSet].some(t => t && (t.includes(k) || k.includes(t))))
+      const officialTitleHit = Boolean(k) && (titleInInjected || inOutput)
+      const dynamicGreen = entry?.constant !== true && (
+        isForeignTitle(title) || dynamicTitleSet.has(k) || isDynamicGreenEntry(entry)
+      )
+      const contextKind = entry?.constant === true && entry?.enabled !== false
+        ? 'constant'
+        : historyCacheHit
+          ? 'cache'
+          : servedByPlugin
+            ? 'plugin'
+            : officialTitleHit
+              ? (dynamicGreen ? 'noncache' : 'cache')
+              : 'none'
+      const inCache = contextKind === 'cache'
       const injectedTimes = [...injectedCounts.entries()].reduce((acc, [t, n]) => {
         if (!t || !k) return acc
         return (t.includes(k) || k.includes(t)) ? Math.max(acc, n) : acc
       }, 0)
-      // 常驻条目走稳定前缀：用正文片段到 system 段里实测，确认真的进了请求
-      const prefixSnippet = String(entry?.content || '').replace(/\s+/g, '').slice(0, 24)
-      const servedByPrefix = entry?.constant === true && prefixSnippet.length >= 8 && systemText.includes(prefixSnippet)
+      const servedByPrefix = entry?.constant === true && entry?.enabled !== false
       const servedByTool = Boolean(title) && toolHay.includes(title)
-      const served = [
-        servedByAuto ? '主动' : '',
-        servedByPrefix ? '常驻' : '',
-        servedByTool ? '工具' : '',
-      ].filter(Boolean).join('+') || '无'
+      const bodyHit = bodyHitOfficial || bodyHitPlugin
+      const served = contextKind === 'constant' ? '常驻' : contextKind === 'cache' ? '缓存' : contextKind === 'plugin' ? '补送' : contextKind === 'noncache' ? '非缓存' : '无'
       const isMvu = /^\s*(?:\d+[a-z]?[_\s.-]*)?\[mvu_update\]/i.test(title)
       theory.push({
         ref,
@@ -1097,12 +1178,11 @@ export function apply(ctx) {
         fromGreeting,
         inCandidate,
         inOutput,
-        hitTurn,
-        cdRemaining,
+        inCache,
+        contextKind,
         served,
         servedByAuto,
         servedByPrefix,
-        prefixSnippet,
         servedByTool,
         servedByPlugin,
         bodyHit,
@@ -1114,7 +1194,6 @@ export function apply(ctx) {
         score: scoreByRef.get(ref) ?? scoreByTitleMap.get(keyTitle(title)) ?? null,
         injectedTimes,
         reason: (diag?.reason ?? '') || (inOutput ? 'output' : (inCandidate ? 'candidate' : '')),
-        coolingDown: entry?.coolingDown === true || entry?.cooling === true || diag?.reason === 'coolDown' || diag?.reason === 'cooldown',
         hits: [...fromInput, ...fromPrev, ...fromGreeting].length,
       })
     }
@@ -1157,7 +1236,8 @@ export function apply(ctx) {
       const keys = primaryKeysOf(entry).concat(secondaryKeysOf(entry))
       // 卡内但不在本局世界书的条目也要照常算命中，否则命中来源永远是空
       const fromInput = matchesEntry(entry, playerInput) ? keys : []
-      const fromPrev = matchesEntry(entry, prevBody + '\n' + greeting) ? keys : []
+      const fromPrev = matchesEntry(entry, prevBody) ? keys : []
+      const fromGreeting = greeting && matchesEntry(entry, greeting) ? keys : []
       return {
         ref: String(entry?.uid ?? entry?.ref ?? ('card:' + keyTitle(title))),
         title,
@@ -1166,12 +1246,12 @@ export function apply(ctx) {
         channel: String(entry?.channel || ''),
         enabled: entry?.enabled !== false,
         keys,
-        fromInput, fromPrev, fromGreeting: [],
-        inCandidate: false, inOutput: false,
-        hitTurn: 0, cdRemaining: 0, served: false, servedByAuto: false, servedByPrefix: false,
-        prefixSnippet: '', servedByTool: false, servedByPlugin: false, bodyHit: false,
-        isTemp: false, score: null, injectedTimes: 0, reason: '', coolingDown: false,
-        hits: fromInput.length + fromPrev.length,
+        fromInput, fromPrev, fromGreeting,
+        inCandidate: false, inOutput: false, inCache: false, contextKind: 'none',
+        served: '无', servedByAuto: false, servedByPrefix: false,
+        servedByTool: false, servedByPlugin: false, bodyHit: false,
+        isTemp: false, score: null, injectedTimes: 0, reason: '',
+        hits: fromInput.length + fromPrev.length + fromGreeting.length,
         notInPool: true,
       }
     }
@@ -1204,6 +1284,26 @@ export function apply(ctx) {
       ...splitInjectedSections(injectedBlock, null, constantTitles),
       ...pluginSections,
     ]
+    const contextCounts = { constant: 0, cache: 0, noncache: 0, plugin: 0, none: 0 }
+    for (const row of orderedTheory) {
+      const kind = row?.contextKind || 'none'
+      if (Object.prototype.hasOwnProperty.call(contextCounts, kind)) contextCounts[kind]++
+    }
+    const turnPackInfo = (() => {
+      const p = lastSent && Number(lastSent.turn) === Number(turn) ? persistForSplit?.lastPacked : null
+      const itemsTok = pluginItemsForTurn.reduce((a, it) => a + (Number(it?.tok) || 0), 0)
+      if (turnPlugin) {
+        return {
+          dropped: Array.isArray(turnPlugin.dropped) ? turnPlugin.dropped : (Array.isArray(p?.dropped) ? p.dropped : []),
+          capacity: Number(turnPlugin.capacity) || Number(p?.capacity) || 0,
+          sentCount: Number.isFinite(Number(turnPlugin.count)) ? Number(turnPlugin.count) : pluginSections.length,
+          usedTok: Number(turnPlugin.usedTok) || itemsTok || Number(p?.usedTok) || 0,
+          budget: Number(turnPlugin.budget) || Number(p?.budget) || Number(persistForSplit?.budget) || 0,
+        }
+      }
+      if (p) return { dropped: p.dropped || [], capacity: Number(p.capacity) || 0, sentCount: Array.isArray(p.sent) ? p.sent.length : pluginSections.length, usedTok: Number(p.usedTok) || 0, budget: Number(p.budget) || Number(persistForSplit?.budget) || 0 }
+      return { dropped: [], capacity: 0, sentCount: pluginSections.length, usedTok: 0, budget: Number(persistForSplit?.budget) || 0 }
+    })()
     const injectedDupes = (() => {
       const official = injectedSections.filter(s => s.source === 'official' && s.constant !== true)
       const out = []
@@ -1265,18 +1365,23 @@ export function apply(ctx) {
       poolTitles: pool.map(e => String(e?.title ?? e?.comment ?? e?.name ?? '')).filter(Boolean),
       outputs: outputs.map(o => ({ ref: o?.ref, title: o?.title, chars: String(o?.text || '').length, tok: estimateTokens(o?.text || '') })),
       diagnostics: diagnostics.map(d => ({ ref: d?.ref, title: d?.title, reason: d?.reason })),
+      contextCounts,
+      cacheTitles: orderedTheory.filter(r => r.contextKind === 'cache').map(r => r.title),
       injected: {
         titles: injectedTitles,
+        officialTitles: officialTitles,
+        dynamicTitles: pluginSections.map(s => s.title),
         chars: injectedBlock.length,
+        pluginChars: pluginHay.length,
         head: injectedBlock.slice(0, 600),
         sections: injectedSections,
         dupes: injectedDupes,
         // 本轮因预算或段落容量没送出去的命中条目（整条放弃，不会残缺）
-        dropped: Array.isArray(persistForSplit?.lastPacked?.dropped) ? persistForSplit.lastPacked.dropped : [],
-        capacity: Number(persistForSplit?.lastPacked?.capacity) || 0,
-        sentCount: Array.isArray(persistForSplit?.lastPacked?.sent) ? persistForSplit.lastPacked.sent.length : 0,
-        usedTok: Number(persistForSplit?.lastPacked?.usedTok) || 0,
-        budget: Number(persistForSplit?.lastPacked?.budget) || 0,
+        dropped: turnPackInfo.dropped,
+        capacity: turnPackInfo.capacity,
+        sentCount: turnPackInfo.sentCount,
+        usedTok: turnPackInfo.usedTok,
+        budget: turnPackInfo.budget,
       },
       tools,
     }
